@@ -45,7 +45,7 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from nmp_gen_exp2_lut import build as exp2_build, IDX_W, REM_W, OUT_FRAC   # noqa: E402
 
-D_HEAD = 128
+D_HEAD = 128                      # overridden by --d-head; see set_d_head()
 ELEM_PER_BEAT = 16
 BLK_PER_ROW = D_HEAD // ELEM_PER_BEAT
 ACC_FRAC = 32                     # P_NMP_ACC_FRAC
@@ -54,7 +54,7 @@ P_EXP = -21                       # p_fixed * 2^-31 = sig * 2^(exp - 10)
 
 # Step 2: the scale and the change of base folded into one Q0.32 constant,
 # the same literal the RTL carries as LP_SCALE
-SCALE_Q32 = 0x20A4FB7B            # log2(e) / sqrt(128)
+SCALE_Q32 = 0x20A4FB7B            # log2(e)/sqrt(d); recomputed by set_d_head()
 SCALE_FRAC = 32
 SCORE_FRAC = 16                   # s' is Q15.16
 SCORE_W = 32
@@ -222,9 +222,35 @@ def reference(q, K, V):
     return s_bits, ot_bits, l_bits, m_word, o_bits, m / float(1 << SCORE_FRAC), l_real, n_sat
 
 
+def set_d_head(d):
+    """Point every d-dependent constant at a new head dimension.
+
+    d must be a power of two: the RTL splits the block offset as
+    {token, block} with a $clog2(BLK_PER_ROW)-wide block field. The scale
+    constant is the SAME formula the RTL uses (see P_NMP_SCALE_Q32 in
+    nmp_accelerator.svh); at d = 128 it reproduces 0x20A4FB7B exactly.
+    """
+    global D_HEAD, BLK_PER_ROW, SCALE_Q32
+    if d & (d - 1):
+        raise SystemExit(f"--d-head {d}: must be a power of two")
+    if d % ELEM_PER_BEAT:
+        raise SystemExit(f"--d-head {d}: must be a multiple of {ELEM_PER_BEAT}")
+    D_HEAD      = d
+    BLK_PER_ROW = d // ELEM_PER_BEAT
+    SCALE_Q32   = int(round(math.log2(math.e) / math.sqrt(d) * (1 << 32)))
+    known = {64: 0x2E2A8ECA, 128: 0x20A4FB7B, 256: 0x17154765,
+             512: 0x10527DBE, 1024: 0x0B8AA3B3}
+    if d in known and SCALE_Q32 != known[d]:
+        raise SystemExit(f"scale constant does not match the RTL for d={d}: "
+                         f"0x{SCALE_Q32:08X} != 0x{known[d]:08X}")
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--seq-len", type=int, default=256, help="S, tokens in the context (1..2048)")
+    ap.add_argument("--seq-len", type=int, default=256, help="S, tokens in the context (up to P_NMP_MAX_SEQ_LEN)")
+    ap.add_argument("--d-head", type=int, default=128,
+                    help="head dimension d (power of two: 64, 128, 256, 512). "
+                         "Must match P_NMP_D_HEAD in nmp_accelerator.svh")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--out-dir", default=".")
     ap.add_argument("--dist", default="normal", choices=["normal", "wide", "extreme"],
@@ -232,8 +258,9 @@ def main():
                          "extreme: wide plus zeros, fp16 subnormals and values up to ~1e4")
     args = ap.parse_args()
 
+    set_d_head(args.d_head)
     S = args.seq_len
-    assert 1 <= S <= 2048
+    assert 1 <= S <= 65536, "S above 65536: raise P_NMP_MAX_SEQ_LEN in the .svh as well"
     rng = np.random.default_rng(args.seed)
 
     # q, k ~ N(0,1): scores q.k/sqrt(d) ~ N(0,1), a realistic softmax spread

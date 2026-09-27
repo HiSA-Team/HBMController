@@ -7,13 +7,13 @@ create_clock -period 10.000 [get_ports APB_PCLK_1]
 #create_clock -period 10.000 [get_ports HBM_REF_CLK_1]
 
 #------------------------------------------------------------------------------
-# Pin di package.
+# Package pins.
 #
-# ATTENZIONE: BJ43 e D32 sono pin della AU280. Sulla AU50 Vivado risponde
+# WARNING: BJ43 and D32 are AU280 pins. On the AU50 Vivado answers
 #   [Common 17-69] 'BJ43' is not a valid site or package pin name
-# e il vincolo viene semplicemente saltato (l'implementazione continua, ma quei
-# due segnali vengono piazzati dove capita). Se la AU50 serve davvero, questi
-# due vanno spostati in un XDC per board.
+# and the constraint is simply skipped (implementation goes on, but those
+# two signals are placed wherever the placer puts them). If the AU50 is really
+# needed, these two must move to a per-board XDC.
 #------------------------------------------------------------------------------
 set_property PACKAGE_PIN BJ43 [get_ports HBM_REF_CLK_0]
 set_property PACKAGE_PIN D32  [get_ports hbm_cattrip_output]
@@ -34,17 +34,17 @@ set_property IOSTANDARD LVCMOS18 [get_ports hbm_cattrip_output]
 #------------------------------------------------------------------------------
 # Floorplan
 #
-# 2026-09-12: qui c'era scritto genblk2[i], ma il netlist chiamava quei blocchi
-# genblk4[i] - i generate in HBM_controller_top.sv erano anonimi e Vivado li
-# numera da solo. get_cells non trovava niente, add_cells_to_pblock aggiungeva
-# una lista vuota, e il floorplan non veniva applicato: ogni canale finiva
-# sparso su ~20 regioni di clock e il percorso peggiore era 3 ns di puro
-# routing con ZERO livelli di logica (flop -> pin WDATA dell'HBM).
+# 2026-09-12: this used to say genblk2[i], but the netlist called those blocks
+# genblk4[i] - the generate blocks in HBM_controller_top.sv were unnamed and
+# Vivado numbers them on its own. get_cells found nothing, add_cells_to_pblock
+# added an empty list, and the floorplan was not applied: every channel ended
+# up spread over ~20 clock regions and the worst path was 3 ns of pure
+# routing with ZERO logic levels (flop -> HBM WDATA pin).
 #
-# Ora i generate hanno un nome (g_channel), quindi questi path sono stabili.
-# Il controllo che i pblock siano davvero pieni sta in
-# scripts/check_floorplan.tcl, agganciato come hook post-opt_design: in un XDC
-# non si possono usare if/foreach (Designutils 20-1307).
+# The generate blocks now have a name (g_channel), so these paths are stable.
+# The check that the pblocks are really populated is in
+# scripts/check_floorplan.tcl, hooked post-opt_design: an XDC cannot use
+# if/foreach (Designutils 20-1307).
 #------------------------------------------------------------------------------
 create_pblock pblock_1
 add_cells_to_pblock [get_pblocks pblock_1] [get_cells [list \
@@ -72,9 +72,9 @@ add_cells_to_pblock [get_pblocks pblock_2] [get_cells [list \
     {u_hbm_core/u_mmcm_1} ]]
 resize_pblock [get_pblocks pblock_2] -add {CLOCKREGION_X4Y0:CLOCKREGION_X7Y2}
 
-# Le regioni sono tarate sulla AU50 (2 SLR, X0..X7 Y0..Y7, HBM in basso).
-# Sulla AU280 la geometria e' diversa (3 SLR): se resta congestionata, e' il
-# primo numero da rivedere. Dopo place_design:
+# The regions are tuned for the AU50 (2 SLRs, X0..X7 Y0..Y7, HBM at the bottom).
+# On the AU280 the geometry is different (3 SLRs): if it stays congested, this
+# is the first number to revisit. After place_design:
 #     report_utilization -pblocks [get_pblocks]
 
 #------------------------------------------------------------------------------
@@ -83,7 +83,7 @@ resize_pblock [get_pblocks pblock_2] -add {CLOCKREGION_X4Y0:CLOCKREGION_X7Y2}
 set_false_path -from [get_clocks *APB_PCLK_0] -to [get_clocks *APB_PCLK_1]
 set_false_path -from [get_clocks *APB_PCLK_1] -to [get_clocks *APB_PCLK_0]
 
-# Rilascio del reset: primo stadio del sincronizzatore, per canale.
+# Reset release: first synchronizer stage, per channel.
 set_false_path -from [get_pins u_hbm_core/rst_st0_n_reg/C] -to [get_pins {u_hbm_core/rst0_st0_r1_n_reg[0]/D}]
 set_false_path -from [get_pins u_hbm_core/rst_st0_n_reg/C] -to [get_pins {u_hbm_core/rst0_st0_r1_n_reg[1]/D}]
 set_false_path -from [get_pins u_hbm_core/rst_st0_n_reg/C] -to [get_pins {u_hbm_core/rst0_st0_r1_n_reg[2]/D}]
@@ -103,15 +103,16 @@ set_false_path -from [get_pins u_hbm_core/rst_st0_n_1_reg/C] -to [get_pins {u_hb
 # set_false_path -from [get_pins u_hbm_core/rst_st0_n_2_reg/C] -to [get_pins {u_hbm_core/rst0_st0_r1_n_reg[15]/D}]
 
 #------------------------------------------------------------------------------
-# NON abilitare finche' non abbiamo guardato cosa attraversa davvero.
+# Do NOT enable until we have looked at what really crosses.
 #
-# report_clock_interaction classifica APB_PCLK_0 -> dfi_clk_in[*] come
-# "No Common Clock / Timed (unsafe)": ~36000 endpoint, TNS -886 ns, cioe' lo
-# 0,7 % del totale. NON e' il collo di bottiglia (il 99,3 % e' dfi[i] -> dfi[i]).
+# report_clock_interaction classifies APB_PCLK_0 -> dfi_clk_in[*] as
+# "No Common Clock / Timed (unsafe)": ~36000 endpoints, TNS -886 ns, i.e.
+# 0.7 % of the total. It is NOT the bottleneck (99.3 % is dfi[i] -> dfi[i]).
 #
-# Fra quegli endpoint ci sono i /CE di cmd_queue_reg nei bank scheduler: un
-# enable che nasce a 100 MHz e arriva su flop a 450 MHz. Se non e' sincronizzato
-# e' un bug CDC vero, e dichiarare i domini asincroni lo nasconderebbe.
+# Among those endpoints are the /CE pins of cmd_queue_reg in the bank
+# schedulers: an enable born at 100 MHz that lands on 450 MHz flops. If it is
+# not synchronized it is a real CDC bug, and declaring the domains asynchronous
+# would hide it.
 #
 # set_clock_groups -asynchronous \
 #     -group [get_clocks {APB_PCLK_0 APB_PCLK_1}] \

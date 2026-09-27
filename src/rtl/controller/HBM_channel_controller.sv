@@ -12,13 +12,42 @@ module HBM_channel_controller (
 
     `DEFINE_DFI_MASTER_PORTS,
 
-    /* Extern interface to the top switch */
-    input logic [31:0]                 input_address,
-    input logic [1:0]                  input_request,
-    input logic [P_DATA_WIDTH-1:0]     input_write_data,
-    input logic [P_REQ_ID_WIDTH-1:0]   request_id,
-    input logic                        input_request_valid,
-    output logic                       output_request_picked,
+    /* Request port, v2 (2026-09-15): TWO LANES, one per pseudo-channel, each
+       with a same-cycle ready.
+
+       Lane p serves banks [16p, 16p+15]. A request is taken on the edge that
+       ends a cycle in which req_valid_ps<p> and req_ready_ps<p> are both high;
+       everything the controller needs is sampled on that edge, so the
+       requester may put a new request on the lane every cycle. ready is
+       combinational: reset released, the address maps to this lane's
+       pseudo-channel, and the target bank's translator queue is empty.
+
+       Why two lanes: the two halves of the controller behind this port are
+       already independent (translators 0-15 / 16-31, one RAS and one CAS
+       arbiter per PS, one CAS RAM set per PS, one read return per PS), and
+       each PS can move one 256-bit beat per cycle. One lane at one request
+       per cycle would reach half of that; the old single lane with its
+       registered request_picked reached a quarter.
+
+       What the old contract required, and why it is gone: request_picked was
+       registered, and the CAS RAMs were written in the picked cycle from the
+       bus, so the bus had to stay stable for two cycles per request. Now the
+       CAS RAMs are written on the accept edge itself, from the bus, gated by
+       the same combinational condition that makes the translator accept.  */
+    input  logic [31:0]                 req_address_ps0,
+    input  logic [1:0]                  req_request_ps0,
+    input  logic [P_DATA_WIDTH-1:0]     req_write_data_ps0,
+    input  logic [P_REQ_ID_WIDTH-1:0]   req_id_ps0,
+    input  logic                        req_valid_ps0,
+    output logic                        req_ready_ps0,
+
+    input  logic [31:0]                 req_address_ps1,
+    input  logic [1:0]                  req_request_ps1,
+    input  logic [P_DATA_WIDTH-1:0]     req_write_data_ps1,
+    input  logic [P_REQ_ID_WIDTH-1:0]   req_id_ps1,
+    input  logic                        req_valid_ps1,
+    output logic                        req_ready_ps1,
+
     output logic                       reset_hbm_controller,
 
     output logic                       rd_data_valid_ps0,
@@ -30,9 +59,52 @@ module HBM_channel_controller (
 
 );
 
-logic [P_ROW_ADDR_WIDTH-1 : 0]               row_address;
-logic [P_COL_ADDR_WIDTH-1 : 0]               column_address;
-logic [P_BA_ADDR_WIDTH-1  : 0]               bank_address;
+/* ADDRESS MAPPING POLICY, as three functions so both lanes share one copy.
+   Bit for bit the same selections as the generate block that used to sit
+   further down (policy 1 is the one in use; 2-5 were marked "to be adjusted"
+   there and are carried over unchanged).                                   */
+function automatic logic [P_ROW_ADDR_WIDTH-1:0] f_row_of ( input logic [31:0] a );
+    case ( P_MAPPING_POLICY )
+        1:       f_row_of = a[28:15];                   /* 14R-5C-2BG-2B-PC */
+        2:       f_row_of = a[26:13];                   /* 14R-5C-2B-2BG-PC */
+        3:       f_row_of = a[21:8];                    /* PC-2BG-2B-14R-5C */
+        4:       f_row_of = a[26:13];                   /* 14R-PC-2BG-2B-5C */
+        default: f_row_of = a[26:13];                   /* 14R-2BG-2B-5C-PC */
+    endcase
+endfunction
+
+function automatic logic [P_COL_ADDR_WIDTH-1:0] f_col_of ( input logic [31:0] a );
+    case ( P_MAPPING_POLICY )
+        1:       f_col_of = { a[14:10], 1'b1 };
+        2:       f_col_of = { a[12:8],  1'b1 };
+        3:       f_col_of = { a[7:3],   1'b1 };
+        4:       f_col_of = { a[7:3],   1'b1 };
+        default: f_col_of = { a[8:4],   1'b1 };
+    endcase
+endfunction
+
+/* Five bits: [4] is the pseudo-channel, [3:0] the bank inside it */
+function automatic logic [P_BA_ADDR_WIDTH-1:0] f_bank_of ( input logic [31:0] a );
+    case ( P_MAPPING_POLICY )
+        1:       f_bank_of = { a[2], a[6:3] };
+        2:       f_bank_of = { a[2], a[4:3], a[6:5] };
+        3:       f_bank_of = a[26:22];
+        4:       f_bank_of = a[12:8];
+        default: f_bank_of = { a[2], a[12:9] };
+    endcase
+endfunction
+
+/* Per-lane decode */
+logic [P_ROW_ADDR_WIDTH-1 : 0]               row_address_ps0,    row_address_ps1;
+logic [P_COL_ADDR_WIDTH-1 : 0]               column_address_ps0, column_address_ps1;
+logic [P_BA_ADDR_WIDTH-1  : 0]               bank_address_ps0,   bank_address_ps1;
+
+assign row_address_ps0    = f_row_of ( req_address_ps0 );
+assign column_address_ps0 = f_col_of ( req_address_ps0 );
+assign bank_address_ps0   = f_bank_of( req_address_ps0 );
+assign row_address_ps1    = f_row_of ( req_address_ps1 );
+assign column_address_ps1 = f_col_of ( req_address_ps1 );
+assign bank_address_ps1   = f_bank_of( req_address_ps1 );
 
 logic  [0 : P_TOTAL_PER_CHANNEL_BANK_N - 1]  cmd_picked_bank;
 logic  [3:0]                                 cmd_bank                 [0 : P_TOTAL_PER_CHANNEL_BANK_N - 1];
@@ -59,35 +131,58 @@ logic [P_REQ_ID_WIDTH-1:0] req_id_bank     [0 : P_TOTAL_PER_CHANNEL_BANK_N-1];
 logic [P_CMD_ID_WIDTH-1:0] cmd_id_bank     [0 : P_TOTAL_PER_CHANNEL_BANK_N-1];
 
 
-logic [P_TOTAL_PER_CHANNEL_BANK_N-1:0] request_picked;
+logic [P_TOTAL_PER_CHANNEL_BANK_N-1:0] request_picked;      /* registered ack of each translator: kept, no longer used here */
+logic [P_TOTAL_PER_CHANNEL_BANK_N-1:0] request_ready;       /* queue empty, per translator, same cycle */
 logic [P_TOTAL_PER_CHANNEL_BANK_N-1:0] request_valid;
 
-assign request_valid = input_request_valid << bank_address;
+/*******************************************************/
+/* ACCEPT, per lane, same cycle                        */
+/*******************************************************/
+/* ready = reset released
+         & the address really belongs to this lane's pseudo-channel
+         & the target bank's translator has an empty queue.
+   The PS check is deliberate: a lane that silently rerouted a request to
+   the other half would corrupt data; one that refuses it stalls loudly
+   (and says so under DEBUG).                                                */
+logic accept_ps0, accept_ps1;
+
+assign req_ready_ps0 = reset_hbm_controller & ~bank_address_ps0[4] & request_ready[ { 1'b0, bank_address_ps0[3:0] } ];
+assign req_ready_ps1 = reset_hbm_controller &  bank_address_ps1[4] & request_ready[ { 1'b1, bank_address_ps1[3:0] } ];
+
+assign accept_ps0 = req_valid_ps0 & req_ready_ps0;
+assign accept_ps1 = req_valid_ps1 & req_ready_ps1;
+
+/* One-hot valid to the translators: lane 0 can only hit 0-15, lane 1 only 16-31 */
+assign request_valid = ( { { (P_TOTAL_PER_CHANNEL_BANK_N-1) { 1'b0 } }, accept_ps0 } << { 1'b0, bank_address_ps0[3:0] } )
+                     | ( { { (P_TOTAL_PER_CHANNEL_BANK_N-1) { 1'b0 } }, accept_ps1 } << { 1'b1, bank_address_ps1[3:0] } );
+
+`ifdef DEBUG
+always @ ( posedge dfi_clk_buf ) begin
+    if ( reset_hbm_controller && req_valid_ps0 &&  bank_address_ps0[4] )
+        $display("[ CONTROLLER ]: WARNING lane PS0 holds a PS1 address 0x%08x, refused at %0t", req_address_ps0, $time);
+    if ( reset_hbm_controller && req_valid_ps1 && ~bank_address_ps1[4] )
+        $display("[ CONTROLLER ]: WARNING lane PS1 holds a PS0 address 0x%08x, refused at %0t", req_address_ps1, $time);
+end
+`endif
 
 logic [P_REQ_ID_WIDTH-1:0] counter_requests;
 
-assign output_request_picked = |(request_picked);
+/* CAS RAM writes: on the accept edge, straight from the lane's bus.
+   Read requests only need {bank, column}; writes need the data as well.   */
+logic rd_blk_ram_write_en_ps0, rd_blk_ram_write_en_ps1;
+logic wr_blk_ram_write_en_ps0, wr_blk_ram_write_en_ps1;
 
-
-
-logic rd_blk_ram_write_en_ps0;
-assign rd_blk_ram_write_en_ps0 = input_request_valid & ~bank_address[4] &  input_request[0] & |(request_picked);
-
-logic rd_blk_ram_write_en_ps1;
-assign rd_blk_ram_write_en_ps1 = input_request_valid & bank_address[4]  &  input_request[0] & |(request_picked);
-
-logic wr_blk_ram_write_en_ps0;
-assign wr_blk_ram_write_en_ps0 = input_request_valid & ~bank_address[4] & ~input_request[0] & |(request_picked);
-
-logic wr_blk_ram_write_en_ps1;
-assign wr_blk_ram_write_en_ps1 = input_request_valid & bank_address[4]  & ~input_request[0] & |(request_picked);
-
+assign rd_blk_ram_write_en_ps0 = accept_ps0 &  req_request_ps0[0];
+assign rd_blk_ram_write_en_ps1 = accept_ps1 &  req_request_ps1[0];
+assign wr_blk_ram_write_en_ps0 = accept_ps0 & ~req_request_ps0[0];
+assign wr_blk_ram_write_en_ps1 = accept_ps1 & ~req_request_ps1[0];
 
 /* With a REQ_to_CMD_translator queue we just have 128 inflight requests, no more! This could be even optimized with smaller queues, and this can meet the time in implementation */
-logic [P_REQ_ID_CAS_RAM_WIDTH+P_BA_ADDR_WIDTH-2:0] blk_ram_wrt_addr;
 /* The hook, not the ticket: only the low bits of the id pick the CAS slot.
    Must track P_REQ_ID_CAS_RAM_WIDTH, never be a hardcoded slice.            */
-assign blk_ram_wrt_addr = { request_id[P_REQ_ID_CAS_RAM_WIDTH-1:0], bank_address[3:0] };
+logic [P_REQ_ID_CAS_RAM_WIDTH+P_BA_ADDR_WIDTH-2:0] blk_ram_wrt_addr_ps0, blk_ram_wrt_addr_ps1;
+assign blk_ram_wrt_addr_ps0 = { req_id_ps0[P_REQ_ID_CAS_RAM_WIDTH-1:0], bank_address_ps0[3:0] };
+assign blk_ram_wrt_addr_ps1 = { req_id_ps1[P_REQ_ID_CAS_RAM_WIDTH-1:0], bank_address_ps1[3:0] };
 
 logic  [P_DATA_WIDTH-1 : 0] ram_cas_out_ps0;
 logic  [P_DATA_WIDTH-1 : 0] ram_cas_out_ps1;
@@ -105,78 +200,30 @@ logic  [P_BA_ADDR_WIDTH+P_COL_ADDR_WIDTH-1 : 0] wr_ram_cas_address_out_ps1;
 logic  [P_BA_ADDR_WIDTH+P_COL_ADDR_WIDTH-1 : 0] rd_ram_cas_address_out_ps0;
 logic  [P_BA_ADDR_WIDTH+P_COL_ADDR_WIDTH-1 : 0] rd_ram_cas_address_out_ps1;
 
-/* ADDRESS MAPPING POLICY */
+/* ADDRESS MAPPING POLICY: see f_row_of / f_col_of / f_bank_of at the top */
 
-generate
-/* 14R-5C-2BG-2B-PC */
-//`ifdef ADDRESS_MAPPING_1
-// if (P_MAPPING_POLICY == 1) begin
-//     assign row_address    =  input_address[28:15];
-//     assign column_address =  {input_address[14:10], 1'b1};
-//     assign bank_address   =  {input_address[5], input_address[9:6]};
-// //`endif
-// end
-if (P_MAPPING_POLICY == 1) begin
-    assign row_address    =  input_address[28:15];
-    assign column_address =  {input_address[14:10], 1'b1};
-    assign bank_address   =  {input_address[2], input_address[6:3]};
-//`endif
-end
-/* WARNINGGGGGGGGGGGGGGGGGGGGGGGGGGGG */
-/* TO BE ADJUSTED */
-else if (P_MAPPING_POLICY == 2) begin
-/* 14R-5C-2B-2BG-PC */
-//`ifdef ADDRESS_MAPPING_2
-    assign row_address    =  input_address[26:13];
-    assign column_address =  {input_address[12:8], 1'b1};
-    assign bank_address   =  {input_address[2], input_address[4:3],input_address[6:5]};
-//`endif
-end
-else if (P_MAPPING_POLICY == 3) begin
-/* PC-2BG-2B-14R-5C */
-//`ifdef ADDRESS_MAPPING_3
-    assign row_address    =  {input_address[21:8]};
-    assign column_address =  {input_address[7:3], 1'b1};
-    assign bank_address   =  {input_address[26:22]};
-//`endif
-end
-else if (P_MAPPING_POLICY == 4) begin
-/* 14R-PC-2BG-2B-5C */
-//`ifdef ADDRESS_MAPPING_4
-    assign row_address    =  {input_address[26:13]};
-    assign column_address =  {input_address[7:3], 1'b1};
-    assign bank_address   =  {input_address[12:8]};
-//`endif
-end
-else if (P_MAPPING_POLICY == 5) begin
-/* 14R-2BG-2B-5C-PC */
-//`ifdef ADDRESS_MAPPING_5
-    assign row_address    =  input_address[26:13];
-    assign column_address =  {input_address[8:4], 1'b1};
-    assign bank_address   =  {input_address[2], input_address[12:9]};
-//`endif
-end
-endgenerate
-/* END ADDRESS MAPPING POLICY */
-
-/* TRACK THE NUMBER OF REQUESTS */
+/* TRACK THE NUMBER OF REQUESTS (debug only). Two lanes can accept in the
+   same cycle, hence the 2-bit add.                                          */
 always @(posedge dfi_clk_buf or negedge reset_hbm_controller ) begin
     if ( reset_hbm_controller == 1'b0 ) begin
         counter_requests <= { P_REQ_ID_WIDTH { 1'b0 } };
     end
     else begin
-        if ( |(request_picked) == 1'b1 ) begin
-            counter_requests <= counter_requests + 1'b1;
+        if ( accept_ps0 | accept_ps1 ) begin
+            counter_requests <= counter_requests + { { (P_REQ_ID_WIDTH-1) { 1'b0 } }, accept_ps0 }
+                                                 + { { (P_REQ_ID_WIDTH-1) { 1'b0 } }, accept_ps1 };
             `ifdef DEBUG
-                $display("[ CONTROLLER %d ]: REQ: %d - CMD: %d (%d) sent at %d", 1'b0, counter_requests, 1'b0, 1'b0, $time);
+                if ( accept_ps0 ) $display("[ CONTROLLER ]: PS0 accepted id %0d bank %0d at %0t", req_id_ps0, bank_address_ps0[3:0], $time);
+                if ( accept_ps1 ) $display("[ CONTROLLER ]: PS1 accepted id %0d bank %0d at %0t", req_id_ps1, bank_address_ps1[3:0], $time);
             `endif
         end
     end
 end
 
 
+/* Each translator sees the bus of its own lane */
 always_comb begin
-    foreach (input_req_id[i]) input_req_id[i] <= request_id /* counter_requests */;
+    foreach (input_req_id[i]) input_req_id[i] = ( i < P_BA_N_PS ) ? req_id_ps0 : req_id_ps1;
 end
 
 
@@ -190,10 +237,10 @@ block_ram #
 )
 cas_data_ps0
 (
-    .data_in(input_write_data),
+    .data_in(req_write_data_ps0),
     .read_addr(wr_ram_cas_address_req_id_ps0),
 
-    .write_addr(blk_ram_wrt_addr),
+    .write_addr(blk_ram_wrt_addr_ps0),
     .wr_en(wr_blk_ram_write_en_ps0),
     .clk(dfi_clk_buf),
     .data_out(ram_cas_out_ps0)
@@ -206,9 +253,9 @@ block_ram #
 )
 cas_data_ps1
 (
-    .data_in(input_write_data),
+    .data_in(req_write_data_ps1),
     .read_addr(wr_ram_cas_address_req_id_ps1),
-    .write_addr(blk_ram_wrt_addr),
+    .write_addr(blk_ram_wrt_addr_ps1),
     .wr_en(wr_blk_ram_write_en_ps1),
     .clk(dfi_clk_buf),
     .data_out(ram_cas_out_ps1)
@@ -222,9 +269,9 @@ block_ram #
 )
 wr_cas_address_ps0
 (
-    .data_in({bank_address, column_address}),
+    .data_in({bank_address_ps0, column_address_ps0}),
     .read_addr(wr_ram_cas_address_req_id_ps0),
-    .write_addr(blk_ram_wrt_addr),
+    .write_addr(blk_ram_wrt_addr_ps0),
     .wr_en(wr_blk_ram_write_en_ps0),
     .clk(dfi_clk_buf),
     .data_out(wr_ram_cas_address_out_ps0)
@@ -237,9 +284,9 @@ block_ram #
 )
 wr_cas_address_ps1
 (
-    .data_in({bank_address, column_address}),
+    .data_in({bank_address_ps1, column_address_ps1}),
     .read_addr(wr_ram_cas_address_req_id_ps1),
-    .write_addr(blk_ram_wrt_addr),
+    .write_addr(blk_ram_wrt_addr_ps1),
     .wr_en(wr_blk_ram_write_en_ps1),
     .clk(dfi_clk_buf),
     .data_out(wr_ram_cas_address_out_ps1)
@@ -254,9 +301,9 @@ block_ram #
 )
 rd_cas_address_ps0
 (
-    .data_in({bank_address, column_address}),
+    .data_in({bank_address_ps0, column_address_ps0}),
     .read_addr(rd_ram_cas_address_req_id_ps0),
-    .write_addr(blk_ram_wrt_addr),
+    .write_addr(blk_ram_wrt_addr_ps0),
     .wr_en(rd_blk_ram_write_en_ps0),
     .clk(dfi_clk_buf),
     .data_out(rd_ram_cas_address_out_ps0)
@@ -269,9 +316,9 @@ block_ram #
 )
 rd_cas_address_ps1
 (
-    .data_in({bank_address, column_address}),
+    .data_in({bank_address_ps1, column_address_ps1}),
     .read_addr(rd_ram_cas_address_req_id_ps1),
-    .write_addr(blk_ram_wrt_addr),
+    .write_addr(blk_ram_wrt_addr_ps1),
     .wr_en(rd_blk_ram_write_en_ps1),
     .clk(dfi_clk_buf),
     .data_out(rd_ram_cas_address_out_ps1)
@@ -305,10 +352,11 @@ generate
                 .clk               (dfi_clk_buf              ),
                 .rst_n             (reset_hbm_controller     ),
                 .input_req_id      (input_req_id[i]          ),
-                .input_request     (input_request            ),
-                .row_address       (row_address              ),
+                .input_request     ( ( i < P_BA_N_PS ) ? req_request_ps0 : req_request_ps1 ),
+                .row_address       ( ( i < P_BA_N_PS ) ? row_address_ps0 : row_address_ps1 ),
                 .request_valid     (request_valid[i]         ),
                 .request_picked    (request_picked[i]        ),
+                .request_ready     (request_ready[i]         ),
                 .req_id            (req_id[i]                ),
                 .cmd_id            (cmd_id[i]                ),
                 .cmd_picked        (cmd_picked_dispatcher[i] ),

@@ -66,13 +66,20 @@ BUFG u_apb_bufg ( .I (apb_ibuf_o), .O (apb_clk_g)  );
 /**************************************/
 wire                      dfi_clk_buf          [0:NCH-1];
 
-wire [31:0]               address              [0:NCH-1];
-wire [1:0]                request              [0:NCH-1];
-wire [DW-1:0]             write_data           [0:NCH-1];
-wire                      request_valid        [0:NCH-1];
-wire                      request_picked       [0:NCH-1];
+/* Request port v2: two lanes per channel, one per pseudo-channel */
+wire [31:0]               req_address_ps0      [0:NCH-1];
+wire [1:0]                req_request_ps0      [0:NCH-1];
+wire [DW-1:0]             req_write_data_ps0   [0:NCH-1];
+wire [P_REQ_ID_WIDTH-1:0] req_id_ps0           [0:NCH-1];
+wire                      req_valid_ps0        [0:NCH-1];
+wire                      req_ready_ps0        [0:NCH-1];
+wire [31:0]               req_address_ps1      [0:NCH-1];
+wire [1:0]                req_request_ps1      [0:NCH-1];
+wire [DW-1:0]             req_write_data_ps1   [0:NCH-1];
+wire [P_REQ_ID_WIDTH-1:0] req_id_ps1           [0:NCH-1];
+wire                      req_valid_ps1        [0:NCH-1];
+wire                      req_ready_ps1        [0:NCH-1];
 wire                      reset_hbm_controller [0:NCH-1];
-wire [P_REQ_ID_WIDTH-1:0] request_id           [0:NCH-1];
 
 wire                      rd_data_valid_ps0    [0:NCH-1];
 wire                      rd_data_valid_ps1    [0:NCH-1];
@@ -104,11 +111,11 @@ wire [31:0] cyc_pass_k, cyc_softmax, cyc_pass_v, cyc_total;
 wire [31:0] stall_credit_cnt, wait_picked_cnt, starve_cnt, n_beats, n_dropped;
 wire        arith_overflow;
 
-wire [31:0]               eng_address;
-wire [1:0]                eng_request;
-wire [DW-1:0]             eng_write_data;
-wire [P_REQ_ID_WIDTH-1:0] eng_request_id;
-wire                      eng_request_valid;
+wire [31:0]               eng_address_ps0,       eng_address_ps1;
+wire [1:0]                eng_request_ps0,       eng_request_ps1;
+wire [DW-1:0]             eng_write_data_ps0,    eng_write_data_ps1;
+wire [P_REQ_ID_WIDTH-1:0] eng_request_id_ps0,    eng_request_id_ps1;
+wire                      eng_request_valid_ps0, eng_request_valid_ps1;
 
 nmp_head_engine u_engine (
     .clock_i              (ch0_clk),
@@ -127,12 +134,18 @@ nmp_head_engine u_engine (
     .o_o                  (o_data),
     .l_o                  (l_data),
     .m_o                  (m_data),
-    .address_o            (eng_address),
-    .request_o            (eng_request),
-    .write_data_o         (eng_write_data),
-    .request_id_o         (eng_request_id),
-    .request_valid_o      (eng_request_valid),
-    .request_picked_i     (request_picked[0]),
+    .address_ps0_o        (eng_address_ps0),
+    .request_ps0_o        (eng_request_ps0),
+    .write_data_ps0_o     (eng_write_data_ps0),
+    .request_id_ps0_o     (eng_request_id_ps0),
+    .request_valid_ps0_o  (eng_request_valid_ps0),
+    .request_ready_ps0_i  (req_ready_ps0[0]),
+    .address_ps1_o        (eng_address_ps1),
+    .request_ps1_o        (eng_request_ps1),
+    .write_data_ps1_o     (eng_write_data_ps1),
+    .request_id_ps1_o     (eng_request_id_ps1),
+    .request_valid_ps1_o  (eng_request_valid_ps1),
+    .request_ready_ps1_i  (req_ready_ps1[0]),
     .rd_data_valid_ps0_i  (rd_data_valid_ps0[0]),
     .rd_data_req_id_ps0_i (rd_data_req_id_ps0[0]),
     .rd_data_ps0_i        (rd_data_ps0[0]),
@@ -156,18 +169,28 @@ genvar gj;
 generate
     for ( gj = 0; gj < NCH; gj++ ) begin : g_drive
         if ( gj == 0 ) begin : g_ch0
-            assign address[gj]       = eng_address;
-            assign request[gj]       = eng_request;
-            assign write_data[gj]    = eng_write_data;
-            assign request_valid[gj] = eng_request_valid;
-            assign request_id[gj]    = eng_request_id;
+            assign req_address_ps0[gj]    = eng_address_ps0;
+            assign req_request_ps0[gj]    = eng_request_ps0;
+            assign req_write_data_ps0[gj] = eng_write_data_ps0;
+            assign req_id_ps0[gj]         = eng_request_id_ps0;
+            assign req_valid_ps0[gj]      = eng_request_valid_ps0;
+            assign req_address_ps1[gj]    = eng_address_ps1;
+            assign req_request_ps1[gj]    = eng_request_ps1;
+            assign req_write_data_ps1[gj] = eng_write_data_ps1;
+            assign req_id_ps1[gj]         = eng_request_id_ps1;
+            assign req_valid_ps1[gj]      = eng_request_valid_ps1;
         end
         else begin : g_idle
-            assign address[gj]       = 32'd0;
-            assign request[gj]       = 2'd0;
-            assign write_data[gj]    = { DW { 1'b0 } };
-            assign request_valid[gj] = 1'b0;
-            assign request_id[gj]    = { P_REQ_ID_WIDTH { 1'b0 } };
+            assign req_address_ps0[gj]    = 32'd0;
+            assign req_request_ps0[gj]    = 2'd0;
+            assign req_write_data_ps0[gj] = { DW { 1'b0 } };
+            assign req_id_ps0[gj]         = { P_REQ_ID_WIDTH { 1'b0 } };
+            assign req_valid_ps0[gj]      = 1'b0;
+            assign req_address_ps1[gj]    = 32'd0;
+            assign req_request_ps1[gj]    = 2'd0;
+            assign req_write_data_ps1[gj] = { DW { 1'b0 } };
+            assign req_id_ps1[gj]         = { P_REQ_ID_WIDTH { 1'b0 } };
+            assign req_valid_ps1[gj]      = 1'b0;
         end
     end
 endgenerate
@@ -256,13 +279,19 @@ HBM_controller_top #(
     .APB_PRESET_N_1      (APB_PRESET_N_1),
     .dfi_clk_buf         (dfi_clk_buf),
     .hbm_cattrip_output  (hbm_cattrip_output),
-    .address             (address),
-    .request             (request),
-    .write_data          (write_data),
-    .request_valid       (request_valid),
-    .request_picked      (request_picked),
+    .req_address_ps0     (req_address_ps0),
+    .req_request_ps0     (req_request_ps0),
+    .req_write_data_ps0  (req_write_data_ps0),
+    .req_id_ps0          (req_id_ps0),
+    .req_valid_ps0       (req_valid_ps0),
+    .req_ready_ps0       (req_ready_ps0),
+    .req_address_ps1     (req_address_ps1),
+    .req_request_ps1     (req_request_ps1),
+    .req_write_data_ps1  (req_write_data_ps1),
+    .req_id_ps1          (req_id_ps1),
+    .req_valid_ps1       (req_valid_ps1),
+    .req_ready_ps1       (req_ready_ps1),
     .reset_hbm_controller(reset_hbm_controller),
-    .request_id          (request_id),
     .rd_data_valid_ps0   (rd_data_valid_ps0),
     .rd_data_valid_ps1   (rd_data_valid_ps1),
     .rd_data_req_id_ps0  (rd_data_req_id_ps0),

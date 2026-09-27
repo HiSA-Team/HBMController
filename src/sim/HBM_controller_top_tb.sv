@@ -33,6 +33,8 @@
 // The RTL keeps its own "[ LLCF ]: REQ: .. served at .." prints (DEBUG).
 // ---------------------------------------------------------------------------
 
+`include "hbm_controller.svh"
+
 module HBM_controller_top_tb(
 
     );
@@ -40,8 +42,9 @@ module HBM_controller_top_tb(
     // Must match HBM_controller_top; PHY/MMCM/HBM stacks in that module are built for 16 lanes.
     localparam int    N_CHANNELS    = 16;
     localparam string TRACE_FILE    = "./example_0.txt";
-    // Must match P_REQ_ID_WIDTH in hbm_controller.svh when DEBUG is defined (sim_1 fileset).
-    localparam int    REQ_ID_W      = 24;
+    // Was a hard 24 from the DEBUG-only id of before 2026-09-11; the id has
+    // one width for every build now, so take it from hbm_controller.svh.
+    localparam int    REQ_ID_W      = P_REQ_ID_WIDTH;
     // DFI cycles to wait for outstanding reads after the last channel finished its trace.
     localparam int    DRAIN_TIMEOUT = 5000;
     // How many data mismatches to print in full before going quiet (per channel).
@@ -91,6 +94,12 @@ end
 ////////////////////////////////////////////////////////////////////////////////
 logic clk_450 [0:N_CHANNELS-1];
 
+// The stimulus keeps one request in flight per channel, in trace order, on
+// {input_*, request_valid, request_id}. Port v2 (2026-09-15) has two lanes,
+// one per pseudo-channel, with a same-cycle ready: the request is put on the
+// lane of its PS (policy 1: a[2]) and request_picked below is the same-cycle
+// accept, so the driver's "advance on the edge where valid & picked" is
+// exactly the v2 handshake.
 reg  [31:0]         input_address        [0:N_CHANNELS-1];
 reg  [255:0]        input_data           [0:N_CHANNELS-1];
 reg  [1:0]          input_request        [0:N_CHANNELS-1];
@@ -98,6 +107,37 @@ reg                 request_valid        [0:N_CHANNELS-1];
 logic [REQ_ID_W-1:0] request_id          [0:N_CHANNELS-1];
 wire                request_picked       [0:N_CHANNELS-1];
 wire                reset_hbm_controller [0:N_CHANNELS-1];
+
+logic [31:0]         req_address_ps0     [0:N_CHANNELS-1];
+logic [1:0]          req_request_ps0     [0:N_CHANNELS-1];
+logic [255:0]        req_write_data_ps0  [0:N_CHANNELS-1];
+logic [REQ_ID_W-1:0] req_id_ps0          [0:N_CHANNELS-1];
+logic                req_valid_ps0       [0:N_CHANNELS-1];
+wire                 req_ready_ps0       [0:N_CHANNELS-1];
+logic [31:0]         req_address_ps1     [0:N_CHANNELS-1];
+logic [1:0]          req_request_ps1     [0:N_CHANNELS-1];
+logic [255:0]        req_write_data_ps1  [0:N_CHANNELS-1];
+logic [REQ_ID_W-1:0] req_id_ps1          [0:N_CHANNELS-1];
+logic                req_valid_ps1       [0:N_CHANNELS-1];
+wire                 req_ready_ps1       [0:N_CHANNELS-1];
+
+genvar gl;
+generate
+    for (gl = 0; gl < N_CHANNELS; gl++) begin : g_lane_map
+        wire lane = input_address[gl][2];
+        assign req_address_ps0[gl]    = input_address[gl];
+        assign req_address_ps1[gl]    = input_address[gl];
+        assign req_request_ps0[gl]    = input_request[gl];
+        assign req_request_ps1[gl]    = input_request[gl];
+        assign req_write_data_ps0[gl] = input_data[gl];
+        assign req_write_data_ps1[gl] = input_data[gl];
+        assign req_id_ps0[gl]         = request_id[gl];
+        assign req_id_ps1[gl]         = request_id[gl];
+        assign req_valid_ps0[gl]      = request_valid[gl] & ~lane;
+        assign req_valid_ps1[gl]      = request_valid[gl] &  lane;
+        assign request_picked[gl]     = lane ? req_ready_ps1[gl] : req_ready_ps0[gl];   // same cycle
+    end
+endgenerate
 wire                hbm_cattrip_output;
 
 wire                rd_data_valid_ps0    [0:N_CHANNELS-1];
@@ -255,9 +295,9 @@ generate
 
             if (reset_hbm_controller[gi] == 1'b1 && f_open[gi]) begin
 
-                // The request on the bus has just been accepted (picked is the
-                // registered ack of the previous edge). Log it with the values
-                // still on the bus, then advance the id.
+                // The request on the bus is being accepted on this edge (port
+                // v2: same-cycle ready). Log it with the values on the bus,
+                // then advance the id.
                 if (request_valid[gi] && request_picked[gi]) begin
                     n_req_accepted[gi] = n_req_accepted[gi] + 1;
                     if (input_request[gi] == 2'b01) begin
@@ -273,9 +313,8 @@ generate
                 end
 
                 // Present the next request as soon as the current one is
-                // accepted (or if none is pending). Address/data/id all change
-                // on the same edge, so the bus is stable during the picked cycle
-                // (the CAS RAMs are written in that cycle).
+                // accepted (or if none is pending): one request per cycle at
+                // most from this driver, on the lane of its pseudo-channel.
                 if (~request_valid[gi] || (request_valid[gi] && request_picked[gi])) begin
                     if (!channel_trace_done[gi]) begin
                         tb_next_line(fd[gi], line, ok);
@@ -451,12 +490,18 @@ u_hbm_core (
      .APB_PCLK_1(APB_PCLK),
      .APB_PRESET_N_1(APB_PRESET_N),
 
-    .address(input_address),
-    .request(input_request),
-    .write_data(input_data),
-    .request_valid(request_valid),
-    .request_picked(request_picked),
-    .request_id(request_id),
+    .req_address_ps0(req_address_ps0),
+    .req_request_ps0(req_request_ps0),
+    .req_write_data_ps0(req_write_data_ps0),
+    .req_id_ps0(req_id_ps0),
+    .req_valid_ps0(req_valid_ps0),
+    .req_ready_ps0(req_ready_ps0),
+    .req_address_ps1(req_address_ps1),
+    .req_request_ps1(req_request_ps1),
+    .req_write_data_ps1(req_write_data_ps1),
+    .req_id_ps1(req_id_ps1),
+    .req_valid_ps1(req_valid_ps1),
+    .req_ready_ps1(req_ready_ps1),
     .reset_hbm_controller(reset_hbm_controller),
     .rd_data_valid_ps0(rd_data_valid_ps0),
     .rd_data_valid_ps1(rd_data_valid_ps1),

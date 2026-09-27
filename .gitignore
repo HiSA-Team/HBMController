@@ -30,3 +30,5 @@ CrossSim/crosssim/bin/
 # New doc for now
 doc/nmp
 src/rtl/nmp_accelerator/README.md
+anon_release/
+utils/__pycache__

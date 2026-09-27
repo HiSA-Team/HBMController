@@ -4,9 +4,11 @@
 // clocking and the APB bring-up shared by all of them.
 //
 // Per channel (N_CHANNELS of them, 16 on the U280): an HBM_channel_controller
-// driven by a request port. A request is {address, request, write_data,
-// request_id} qualified by request_valid and consumed when request_picked
-// comes back. Read data returns per pseudo-channel on rd_data_*_ps0/ps1,
+// driven by a request port with TWO LANES, one per pseudo-channel (v2,
+// 2026-09-15). On lane p a request is {address, request, write_data, id}
+// qualified by req_valid_ps<p> and taken on the edge that ends a cycle where
+// req_ready_ps<p> is also high (same-cycle handshake, one request per lane per
+// cycle). Read data returns per pseudo-channel on rd_data_*_ps0/ps1,
 // carrying the request_id of the request that asked for it, so returns can be
 // matched out of order. That id is a tag the controller only forwards: its
 // width is P_REQ_ID_WIDTH in hbm_controller.svh, set by the near-memory
@@ -64,16 +66,26 @@ module HBM_controller_top#
     output dfi_clk_buf [0:N_CHANNELS-1],
     output hbm_cattrip_output,
 
-    /* Request port, one per channel. A request is presented with request_valid
-       and is consumed in the cycle request_picked comes back; the bus must stay
-       stable in that cycle, because that is when the controller samples it. */
-    input  [31:0]               address              [0:N_CHANNELS-1],
-    input  [1:0]                request              [0:N_CHANNELS-1],
-    input  [P_DATA_WIDTH-1:0]   write_data           [0:N_CHANNELS-1],
-    input                       request_valid        [0:N_CHANNELS-1],
-    output                      request_picked       [0:N_CHANNELS-1],
+    /* Request port, one per channel, two lanes per channel (one per
+       pseudo-channel). Same-cycle handshake: a request on lane p is taken on
+       the edge that ends a cycle in which req_valid_ps<p> & req_ready_ps<p>;
+       the requester may change the lane every cycle. See
+       HBM_channel_controller.sv for the contract in full.                  */
+    input  [31:0]               req_address_ps0      [0:N_CHANNELS-1],
+    input  [1:0]                req_request_ps0      [0:N_CHANNELS-1],
+    input  [P_DATA_WIDTH-1:0]   req_write_data_ps0   [0:N_CHANNELS-1],
+    input  [P_REQ_ID_WIDTH-1:0] req_id_ps0           [0:N_CHANNELS-1],
+    input                       req_valid_ps0        [0:N_CHANNELS-1],
+    output                      req_ready_ps0        [0:N_CHANNELS-1],
+
+    input  [31:0]               req_address_ps1      [0:N_CHANNELS-1],
+    input  [1:0]                req_request_ps1      [0:N_CHANNELS-1],
+    input  [P_DATA_WIDTH-1:0]   req_write_data_ps1   [0:N_CHANNELS-1],
+    input  [P_REQ_ID_WIDTH-1:0] req_id_ps1           [0:N_CHANNELS-1],
+    input                       req_valid_ps1        [0:N_CHANNELS-1],
+    output                      req_ready_ps1        [0:N_CHANNELS-1],
+
     output                      reset_hbm_controller [0:N_CHANNELS-1],
-    input  [P_REQ_ID_WIDTH-1:0] request_id           [0:N_CHANNELS-1],
 
     /* Read data, per pseudo-channel. Returns come back in CAS issue order, not
        in request order: rd_data_req_id_* is the tag of the request that asked
@@ -852,12 +864,18 @@ for (i=0; i < N_CHANNELS; i = i+1)  begin : g_channel
             ,.dfi_init_complete             (dfi_init_complete[i])
 
             ,.reset_hbm_controller          (reset_hbm_controller[i])
-            ,.input_write_data              (write_data[i])
-            ,.input_request                 (request[i])
-            ,.input_address                 (address[i])
-            ,.input_request_valid           (request_valid[i])
-            ,.output_request_picked         (request_picked[i])
-            ,.request_id                    (request_id[i])
+            ,.req_address_ps0               (req_address_ps0[i])
+            ,.req_request_ps0               (req_request_ps0[i])
+            ,.req_write_data_ps0            (req_write_data_ps0[i])
+            ,.req_id_ps0                    (req_id_ps0[i])
+            ,.req_valid_ps0                 (req_valid_ps0[i])
+            ,.req_ready_ps0                 (req_ready_ps0[i])
+            ,.req_address_ps1               (req_address_ps1[i])
+            ,.req_request_ps1               (req_request_ps1[i])
+            ,.req_write_data_ps1            (req_write_data_ps1[i])
+            ,.req_id_ps1                    (req_id_ps1[i])
+            ,.req_valid_ps1                 (req_valid_ps1[i])
+            ,.req_ready_ps1                 (req_ready_ps1[i])
 
             ,.rd_data_valid_ps0             (rd_data_valid_ps0[i])
             ,.rd_data_valid_ps1             (rd_data_valid_ps1[i])
@@ -921,12 +939,18 @@ for (i=0; i < N_CHANNELS; i = i+1)  begin : g_channel
             ,.dfi_init_complete             (dfi_init_complete[i])
 
             ,.reset_hbm_controller          (reset_hbm_controller[i])
-            ,.input_write_data              (write_data[i])
-            ,.input_request                 (request[i])
-            ,.input_address                 (address[i])
-            ,.input_request_valid           (request_valid[i])
-            ,.output_request_picked         (request_picked[i])
-            ,.request_id                    (request_id[i])
+            ,.req_address_ps0               (req_address_ps0[i])
+            ,.req_request_ps0               (req_request_ps0[i])
+            ,.req_write_data_ps0            (req_write_data_ps0[i])
+            ,.req_id_ps0                    (req_id_ps0[i])
+            ,.req_valid_ps0                 (req_valid_ps0[i])
+            ,.req_ready_ps0                 (req_ready_ps0[i])
+            ,.req_address_ps1               (req_address_ps1[i])
+            ,.req_request_ps1               (req_request_ps1[i])
+            ,.req_write_data_ps1            (req_write_data_ps1[i])
+            ,.req_id_ps1                    (req_id_ps1[i])
+            ,.req_valid_ps1                 (req_valid_ps1[i])
+            ,.req_ready_ps1                 (req_ready_ps1[i])
 
             ,.rd_data_valid_ps0             (rd_data_valid_ps0[i])
             ,.rd_data_valid_ps1             (rd_data_valid_ps1[i])
@@ -991,12 +1015,18 @@ for (i=0; i < N_CHANNELS; i = i+1)  begin : g_channel
             ,.dfi_init_complete             (dfi_init_complete[i])
 
             ,.reset_hbm_controller          (reset_hbm_controller[i])
-            ,.input_write_data              (write_data[i])
-            ,.input_request                 (request[i])
-            ,.input_address                 (address[i])
-            ,.input_request_valid           (request_valid[i])
-            ,.output_request_picked         (request_picked[i])
-            ,.request_id                    (request_id[i])
+            ,.req_address_ps0               (req_address_ps0[i])
+            ,.req_request_ps0               (req_request_ps0[i])
+            ,.req_write_data_ps0            (req_write_data_ps0[i])
+            ,.req_id_ps0                    (req_id_ps0[i])
+            ,.req_valid_ps0                 (req_valid_ps0[i])
+            ,.req_ready_ps0                 (req_ready_ps0[i])
+            ,.req_address_ps1               (req_address_ps1[i])
+            ,.req_request_ps1               (req_request_ps1[i])
+            ,.req_write_data_ps1            (req_write_data_ps1[i])
+            ,.req_id_ps1                    (req_id_ps1[i])
+            ,.req_valid_ps1                 (req_valid_ps1[i])
+            ,.req_ready_ps1                 (req_ready_ps1[i])
 
             ,.rd_data_valid_ps0             (rd_data_valid_ps0[i])
             ,.rd_data_valid_ps1             (rd_data_valid_ps1[i])

@@ -53,6 +53,23 @@ localparam       P_REQ_ID_WIDTH             = 32'd15;
 
 localparam       P_REQ_ID_CAS_RAM_WIDTH     = 32'd7;
 
+/* CAS arbiter bundling (2026-09-15). The arbiter walks the 16 banks of its
+   pseudo-channel in a fixed order, 16 visits per round, and alternates rounds
+   of reads and rounds of writes. With the original rule the type toggles at
+   EVERY round end, so a read-only stream spends one round in two issuing
+   nothing: 16 dead cycles out of 32, i.e. at most one CAS every two cycles
+   per pseudo-channel, half of what the pseudo-channel can carry.
+
+   With this at 1 the type toggles at a round end only if the other type has
+   a command visible at some bank; otherwise the same type gets another
+   round. Nothing else moves: the visit order, the round length and the
+   registered issue path are untouched, so the worst case of a request is the
+   same as before (finish the current round, then its own slot in the next
+   round of its type) - a pending command of the other type is always seen at
+   the very next round end. What changes is only that empty rounds are no
+   longer paid for. 0 restores the original rule exactly.                    */
+localparam       P_CAS_SKIP_EMPTY_ROUND     = 1;
+
 localparam       P_CMD_ID_WIDTH             = 32'd3;
 
 localparam       LP_BG_N                    = P_BA_N_PS/P_BA_N_G;

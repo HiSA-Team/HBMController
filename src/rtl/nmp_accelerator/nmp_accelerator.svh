@@ -29,8 +29,27 @@ localparam       P_NMP_D_HEAD            = 128;                                 
 localparam       P_NMP_BLK_PER_ROW       = P_NMP_D_HEAD / P_NMP_ELEM_PER_BEAT;     /* 8 blocks per k_t (or v_t)       */
 localparam       P_NMP_BLK_IDX_WIDTH     = $clog2(P_NMP_BLK_PER_ROW);              /* 3                               */
 
-/* Context length supported by the score buffer */
-localparam       P_NMP_MAX_SEQ_LEN       = 2048;
+/* C = log2(e)/sqrt(d) as Q0.32: the constant the score scaling multiplies by.
+   It DEPENDS ON d, so it has to move whenever P_NMP_D_HEAD moves - that is the
+   whole reason it lives here next to d and not as a literal in the engine.
+   Precomputed, so nothing relies on elaboration-time real arithmetic.
+   utils/nmp_gen_vectors.py computes the same value from d with the identical
+   formula. Sweeping another d means adding its row here.
+   Only powers of two are legal: the block offset is split as {token, block}
+   with a P_NMP_BLK_IDX_WIDTH-wide block field, which needs a power-of-two
+   number of blocks per token.                                              */
+localparam logic [31:0] P_NMP_SCALE_Q32 =
+      ( P_NMP_D_HEAD ==   64 ) ? 32'h2E2A8ECA :
+      ( P_NMP_D_HEAD ==  128 ) ? 32'h20A4FB7B :
+      ( P_NMP_D_HEAD ==  256 ) ? 32'h17154765 :
+      ( P_NMP_D_HEAD ==  512 ) ? 32'h10527DBE :
+      ( P_NMP_D_HEAD == 1024 ) ? 32'h0B8AA3B3 : 32'h0000_0000;
+
+/* Context length supported by the score buffer (MAX_SEQ_LEN x 32 bit: 64 KB =
+   16 RAMB36 at 16384). Since the segmented pass (nmp_head_engine, 2026-09-17)
+   this is the ONLY thing that bounds S in the engine; the channel bounds it at
+   2 * S * (d/16) <= 2^24 blocks. The request id width no longer does.       */
+localparam       P_NMP_MAX_SEQ_LEN       = 32768;
 localparam       P_NMP_SEQ_WIDTH         = $clog2(P_NMP_MAX_SEQ_LEN) + 1;          /* 12: holds 0 .. 2048             */
 localparam       P_NMP_SCORE_ADDR_WIDTH  = $clog2(P_NMP_MAX_SEQ_LEN);              /* 11                              */
 
@@ -52,16 +71,51 @@ localparam       P_NMP_P_FIXED_FRAC      = 31;
 /* Lane product: (up to 32-bit significand) x (11-bit significand)            */
 localparam       P_NMP_PROD_W            = P_NMP_P_FIXED_W + P_NMP_SIG_W;          /* 43                              */
 
+/* Stagger the row crossings across the banks. 0 = original mapping (DEFAULT,
+   and the one every number in the paper was measured with), 1 = skewed.
+
+   MEASURED 16/09/2026, Questa, real controller, S = 512, mode B:
+       skew 0 -> 6754 cycles, 38,81 B/cycle, 60,6 % of channel peak
+       skew 1 -> 7360 cycles, 35,62 B/cycle, 55,7 % of channel peak
+   The skew is 9 % SLOWER, not faster, and at S = 2048 it also corrupted the
+   scores. Keep it at 0. The reasoning is in doc/nmp/ottimizzazioni-timing-area.md;
+   the short version is that the engine issues to banks in strict sequential
+   order and cannot skip a busy one, so spreading the row activations over time
+   means almost always having one bank blocked, which stalls the whole in-order
+   stream. Batching them into one window is cheaper for THIS requester.        */
+localparam       P_NMP_ROW_SKEW          = 0;
+
 /* Block index space of one channel: 2^24 blocks of 32 B = 512 MiB */
 localparam       P_NMP_BLK_ADDR_WIDTH    = 24;
 
-/* Beats issued and not yet consumed: 2 x P_RD_ID_BUFFER_LEN (64 reads in flight per PS) */
+/* Beats issued and not yet consumed. Since port v2 (2026-09-15) the address
+   generator keeps one counter PER PSEUDO-CHANNEL, each bounded by
+   P_RD_ID_BUFFER_LEN, the depth of the controller's read-id FIFO for that PS
+   (no backpressure there). The total is only reported for statistics.      */
+localparam       P_NMP_INFLIGHT_PS_MAX   = P_RD_ID_BUFFER_LEN;                     /* 64 per PS                       */
+localparam       P_NMP_INFLIGHT_PS_WIDTH = $clog2(P_NMP_INFLIGHT_PS_MAX);          /* 6                               */
 localparam       P_NMP_INFLIGHT_MAX      = 2 * P_RD_ID_BUFFER_LEN;                 /* 128                             */
 localparam       P_NMP_INFLIGHT_WIDTH    = $clog2(P_NMP_INFLIGHT_MAX);             /* 7                               */
 
-/* Tokens with at least one beat in flight span at most 18 consecutive tokens  */
-/* (128 beats / 8 + 2), so a 32-entry table indexed by t mod 32 never collides */
-localparam       P_NMP_TOK_TABLE_LEN     = 32;
+/* Entries of the token table. The table is indexed by t mod LEN, and an entry
+   lives from the FIRST beat of its token that comes back to the LAST. Two
+   things set that span:
+   1. issue order: at most P_NMP_INFLIGHT_MAX = 128 beats are in flight and a
+      token is d/16 of them, so at most 2048/d consecutive tokens are open by
+      construction (16 at d = 128);
+   2. return order: the two pseudo-channels and the sixteen banks return out
+      of order, and after a refresh one PS can lag the other by ~100 cycles.
+      While a token waits for its last beat the generator keeps issuing, at
+      ~1.3 blocks/cycle, so the span grows by ~130/(d/16) = 2100/d tokens.
+   Measured 2026-09-17 at d = 128, S = 4096: a token lived 176 cycles and the
+   span reached 33 > 32 - two different tokens on one entry, the table merged
+   them, one retired with the wrong score and the other never retired (K pass
+   deadlock). The 2026-09-16 failure at d = 64 was the same thing.
+   So LEN = 8192/d: twice the sum of the two terms, and a power of two so the
+   index stays a bit slice. Floored at 32, which only matters for d >= 512
+   where the span is a handful of tokens. The table is not on any throughput
+   path, so its size does not change a single cycle.                          */
+localparam       P_NMP_TOK_TABLE_LEN     = ( ( 8192 / P_NMP_D_HEAD ) > 32 ) ? ( 8192 / P_NMP_D_HEAD ) : 32;
 localparam       P_NMP_TOK_TABLE_WIDTH   = $clog2(P_NMP_TOK_TABLE_LEN);            /* 5                               */
 
 /* Head output: P_NMP_D_HEAD values */
@@ -77,13 +131,44 @@ localparam       P_NMP_OUT_IDX_WIDTH     = $clog2(P_NMP_D_HEAD);                
 /* A sequential walk on the block index alternates the two PS at every block,     */
 /* changes bank every 2 blocks and changes row every 1024 blocks (32 KiB).        */
 /**********************************************************************************/
+/* Block -> channel address.
+
+   Bit layout of the address the controller expects:
+     [2]      pseudo-channel      [6:3]    bank inside the PS (16)
+     [14:10]  column (32/row)     [28:15]  row
+
+   P_NMP_ROW_SKEW (2026-09-16). With the plain mapping the bank sits in the
+   LOW bits of blk, so all 32 bank instances reach the end of their row at the
+   SAME block index: one row crossing then needs 32 activates back to back,
+   and tFAW serializes them into ~108 idle cycles. Measured at S = 2048: 16
+   rows per pass, ~1500 cycles lost out of 4149 above the floor.
+
+   The skew gives bank b a column offset of b, by adding the bank index to the
+   concatenated {row, column} field. Bank b then crosses its row at a
+   different block index from bank b+1, so at any instant only a couple of
+   banks are activating while the other thirty keep streaming.
+
+   It stays a bijection: at a fixed bank the map is a shift by a constant,
+   which is injective, and two blocks in different banks differ in the bank
+   field anyway. The testbench builds its preload addresses with this same
+   function, so memory content follows the mapping by construction.
+
+   Cost: one 19-bit adder, off the critical path (which is the fp32
+   conversion). Set P_NMP_ROW_SKEW = 0 to get the original mapping back.  */
 function automatic logic [31:0] f_nmp_blk_to_addr (input logic [P_NMP_BLK_ADDR_WIDTH-1:0] blk);
     logic [31:0] address;
+    logic [3:0]  bank;
+    logic [P_NMP_BLK_ADDR_WIDTH-6:0] rowcol;     /* {row, column}, 19 bit */
     address        = 32'd0;
+    bank           = blk[4:1];
+    rowcol         = ( P_NMP_ROW_SKEW != 0 )
+                   ? ( blk[P_NMP_BLK_ADDR_WIDTH-1:5]
+                       + { { (P_NMP_BLK_ADDR_WIDTH-9) { 1'b0 } }, bank } )
+                   :   blk[P_NMP_BLK_ADDR_WIDTH-1:5];
     address[2]     = blk[0];
-    address[6:3]   = blk[4:1];
-    address[14:10] = blk[9:5];
-    address[28:15] = blk[23:10];
+    address[6:3]   = bank;
+    address[14:10] = rowcol[4:0];
+    address[28:15] = rowcol[18:5];
     return address;
 endfunction
 
@@ -137,6 +222,61 @@ function automatic logic [31:0] f_nmp_acc_to_fp32 (input logic signed [P_NMP_ACC
     if (e32 >= 255) return {s, 8'hFF, 23'd0};
     if (e32 <= 0)   return {s, 31'd0};
     return {s, e32[7:0], m25[22:0]};
+endfunction
+
+/******************************************************************************/
+/* The same conversion split in two registered halves (2026-09-18, timing).   */
+/* Half 1: sign, magnitude, position of the leading one.                       */
+/* Half 2: normalise, round, pack. f_nmp_acc_to_fp32(x) ==                      */
+/*         f_nmp_acc_to_fp32_h2(f_nmp_acc_to_fp32_h1(x)) bit for bit: the body  */
+/*         is the one above, cut after the leading-one search.                 */
+/******************************************************************************/
+typedef struct packed {
+    logic                     s;
+    logic                     zero;
+    logic [6:0]               msb;
+    logic [P_NMP_ACC_W-1:0]   mag;
+} t_nmp_fp32_half;
+
+function automatic t_nmp_fp32_half f_nmp_acc_to_fp32_h1 (input logic signed [P_NMP_ACC_W-1:0] acc);
+    t_nmp_fp32_half h;
+    integer         msb;
+    h.s   = acc[P_NMP_ACC_W-1];
+    h.mag = h.s ? (~acc + 1'b1) : acc;
+    h.zero = (h.mag == { P_NMP_ACC_W { 1'b0 } });
+    msb = 0;
+    for (integer i = 0; i < P_NMP_ACC_W; i = i + 1) begin
+        if (h.mag[i]) msb = i;
+    end
+    h.msb = msb[6:0];
+    return h;
+endfunction
+
+function automatic logic [31:0] f_nmp_acc_to_fp32_h2 (input t_nmp_fp32_half h);
+    integer                   msb;
+    integer                   e32;
+    logic [P_NMP_ACC_W-1:0]   shifted;
+    logic [23:0]              m24;
+    logic [24:0]              m25;
+    logic [P_NMP_ACC_W-25:0]  rest;
+    logic                     round_up;
+    if (h.zero) begin
+        return 32'd0;
+    end
+    msb      = h.msb;
+    shifted  = h.mag << (P_NMP_ACC_W - 1 - msb);
+    m24      = shifted[P_NMP_ACC_W-1 -: 24];
+    rest     = shifted[P_NMP_ACC_W-25:0];
+    round_up = rest[P_NMP_ACC_W-25] & ((rest[P_NMP_ACC_W-26:0] != { (P_NMP_ACC_W-25) { 1'b0 } }) | m24[0]);
+    m25      = {1'b0, m24} + {24'd0, round_up};
+    e32      = msb - P_NMP_ACC_FRAC + 127;
+    if (m25[24]) begin
+        m25 = 25'h800000;
+        e32 = e32 + 1;
+    end
+    if (e32 >= 255) return {h.s, 8'hFF, 23'd0};
+    if (e32 <= 0)   return {h.s, 31'd0};
+    return {h.s, e32[7:0], m25[22:0]};
 endfunction
 
 /******************************************************************************/

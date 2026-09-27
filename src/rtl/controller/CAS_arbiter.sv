@@ -160,6 +160,22 @@ end
 /****************************/
 /* BUNDLING TYPE MANAGEMENT */
 /****************************/
+/* 2026-09-15: is there anything of the other type to serve? Looks only at
+   what the banks expose now (a read still behind an ACT is not visible,
+   which is the same information the round itself would have). See
+   P_CAS_SKIP_EMPTY_ROUND in hbm_controller.svh.                            */
+logic any_rd_visible;
+logic any_wrt_visible;
+
+always_comb begin
+    any_rd_visible  = 1'b0;
+    any_wrt_visible = 1'b0;
+    for ( integer k = 0; k < P_BA_N_PS; k = k + 1 ) begin
+        if ( cmd_cas_bank[k] == P_COL_RD  ) any_rd_visible  = 1'b1;
+        if ( cmd_cas_bank[k] == P_COL_WRT ) any_wrt_visible = 1'b1;
+    end
+end
+
 always @(posedge clock_i or negedge reset_ni) begin : actual_cmd_serving_type_driver
     if (reset_ni == 1'b0) begin
         actual_cmd_serving_type <= P_COL_RD;
@@ -167,10 +183,16 @@ always @(posedge clock_i or negedge reset_ni) begin : actual_cmd_serving_type_dr
     else begin
         if (change_round) begin
             if (actual_cmd_serving_type == P_COL_RD) begin
-                actual_cmd_serving_type <= P_COL_WRT;
+                /* original rule: always toggle. New rule: toggle only if a
+                   write is waiting somewhere; otherwise reads get another round */
+                if ( P_CAS_SKIP_EMPTY_ROUND == 0 || any_wrt_visible ) begin
+                    actual_cmd_serving_type <= P_COL_WRT;
+                end
             end
             else begin
-                actual_cmd_serving_type <= P_COL_RD;
+                if ( P_CAS_SKIP_EMPTY_ROUND == 0 || any_rd_visible ) begin
+                    actual_cmd_serving_type <= P_COL_RD;
+                end
             end
         end
         else begin

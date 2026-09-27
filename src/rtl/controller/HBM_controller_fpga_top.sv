@@ -52,13 +52,21 @@ module HBM_controller_fpga_top (
 
     wire dfi_clk_buf [0:NCH-1];
 
-    wire [31:0]               address              [0:NCH-1];
-    wire [1:0]                request              [0:NCH-1];
-    wire [DW-1:0]             write_data           [0:NCH-1];
-    wire                      request_valid        [0:NCH-1];
-    wire                      request_picked       [0:NCH-1];
+    // Two-lane request port (v2): the strobe uses lane PS0 only, addresses
+    // with a[2] = 0 so the lane accepts them; lane PS1 is tied off.
+    wire [31:0]               req_address_ps0      [0:NCH-1];
+    wire [1:0]                req_request_ps0      [0:NCH-1];
+    wire [DW-1:0]             req_write_data_ps0   [0:NCH-1];
+    wire [REQ_ID_W-1:0]       req_id_ps0           [0:NCH-1];
+    wire                      req_valid_ps0        [0:NCH-1];
+    wire                      req_ready_ps0        [0:NCH-1];
+    wire [31:0]               req_address_ps1      [0:NCH-1];
+    wire [1:0]                req_request_ps1      [0:NCH-1];
+    wire [DW-1:0]             req_write_data_ps1   [0:NCH-1];
+    wire [REQ_ID_W-1:0]       req_id_ps1           [0:NCH-1];
+    wire                      req_valid_ps1        [0:NCH-1];
+    wire                      req_ready_ps1        [0:NCH-1];
     wire                      reset_hbm_controller [0:NCH-1];
-    wire [REQ_ID_W-1:0]       request_id           [0:NCH-1];
 
     wire                      rd_data_valid_ps0    [0:NCH-1];
     wire                      rd_data_valid_ps1    [0:NCH-1];
@@ -110,11 +118,16 @@ module HBM_controller_fpga_top (
     genvar gj;
     generate
         for (gj = 0; gj < NCH; gj++) begin : g_drv
-            assign write_data[gj]    = '0;
-            assign request_id[gj]    = '0;
-            assign address[gj]       = ch_addr[gj];
-            assign request[gj]       = (strobing && (strobe_ch == gj)) ? 2'b01 : 2'b00;
-            assign request_valid[gj] = strobing && (strobe_ch == gj);
+            assign req_write_data_ps0[gj] = '0;
+            assign req_id_ps0[gj]         = '0;
+            assign req_address_ps0[gj]    = ch_addr[gj];
+            assign req_request_ps0[gj]    = (strobing && (strobe_ch == gj)) ? 2'b01 : 2'b00;
+            assign req_valid_ps0[gj]      = strobing && (strobe_ch == gj);
+            assign req_write_data_ps1[gj] = '0;
+            assign req_id_ps1[gj]         = '0;
+            assign req_address_ps1[gj]    = '0;
+            assign req_request_ps1[gj]    = 2'b00;
+            assign req_valid_ps1[gj]      = 1'b0;
         end
     endgenerate
 
@@ -131,13 +144,19 @@ module HBM_controller_fpga_top (
         .APB_PRESET_N_1      (APB_PRESET_N_1),
         .dfi_clk_buf         (dfi_clk_buf),
         .hbm_cattrip_output  (hbm_cattrip_output),
-        .address             (address),
-        .request             (request),
-        .write_data          (write_data),
-        .request_valid       (request_valid),
-        .request_picked      (request_picked),
+        .req_address_ps0     (req_address_ps0),
+        .req_request_ps0     (req_request_ps0),
+        .req_write_data_ps0  (req_write_data_ps0),
+        .req_id_ps0          (req_id_ps0),
+        .req_valid_ps0       (req_valid_ps0),
+        .req_ready_ps0       (req_ready_ps0),
+        .req_address_ps1     (req_address_ps1),
+        .req_request_ps1     (req_request_ps1),
+        .req_write_data_ps1  (req_write_data_ps1),
+        .req_id_ps1          (req_id_ps1),
+        .req_valid_ps1       (req_valid_ps1),
+        .req_ready_ps1       (req_ready_ps1),
         .reset_hbm_controller(reset_hbm_controller),
-        .request_id          (request_id),
         .rd_data_valid_ps0   (rd_data_valid_ps0),
         .rd_data_valid_ps1   (rd_data_valid_ps1),
         .rd_data_req_id_ps0  (rd_data_req_id_ps0),

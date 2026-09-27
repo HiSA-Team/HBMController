@@ -63,13 +63,22 @@ module nmp_head_engine (
     output logic signed [31:0]                m_o,              /* the maximum m', Q15.16                */
 
 
-    /* HBM_channel_controller request port */
-    output logic [31:0]                       address_o,
-    output logic [P_REQ_WIDTH-1:0]            request_o,
-    output logic [P_DATA_WIDTH-1:0]           write_data_o,
-    output logic [P_REQ_ID_WIDTH-1:0]         request_id_o,
-    output logic                              request_valid_o,
-    input  logic                              request_picked_i,
+    /* HBM_channel_controller request port, v2 (2026-09-15): two lanes, one
+       per pseudo-channel, same-cycle ready. Lane p carries the blocks of
+       parity p. See nmp_address_generator.sv.                              */
+    output logic [31:0]                       address_ps0_o,
+    output logic [P_REQ_WIDTH-1:0]            request_ps0_o,
+    output logic [P_DATA_WIDTH-1:0]           write_data_ps0_o,
+    output logic [P_REQ_ID_WIDTH-1:0]         request_id_ps0_o,
+    output logic                              request_valid_ps0_o,
+    input  logic                              request_ready_ps0_i,
+
+    output logic [31:0]                       address_ps1_o,
+    output logic [P_REQ_WIDTH-1:0]            request_ps1_o,
+    output logic [P_DATA_WIDTH-1:0]           write_data_ps1_o,
+    output logic [P_REQ_ID_WIDTH-1:0]         request_id_ps1_o,
+    output logic                              request_valid_ps1_o,
+    input  logic                              request_ready_ps1_i,
 
     /* HBM_channel_controller read data */
     input  logic                              rd_data_valid_ps0_i,
@@ -102,20 +111,43 @@ localparam [2:0] S_DONE        = 3'd5;
 
 /* Was a real 1/sqrt(d) = 0.08838834764831845 in v1 step 1: now the model
    scale and the change of base are folded into one exact fixed point constant */
-localparam logic signed [32:0] LP_SCALE = 33'sh0_20A4_FB7B;              /* log2(e)/sqrt(d), d = 128, Q0.32 plus the sign bit */
-localparam [3:0] LP_DRAIN      = 4'd8;                                   /* register stage + 4 lane stages + accumulators */
+localparam logic signed [32:0] LP_SCALE = { 1'b0, P_NMP_SCALE_Q32 };     /* log2(e)/sqrt(d), Q0.32 plus the sign bit; follows P_NMP_D_HEAD */
+localparam [3:0] LP_DRAIN      = 4'd9;                                   /* register stage + 5 lane stages + accumulators (2026-09-18: +1, reduction tree in two stages) */
 
-/* The engine places a returning beat by the distance between its request id and
-   the id that opened the pass, so the ids of one pass must all be distinct, and
-   those of the pass before it must fall outside the window. That needs
-   2 * 8 * S_max values, i.e. 15 bits with S_max = 2048. If P_REQ_ID_WIDTH ever
-   shrinks below that, nothing breaks loudly: beats get placed on the wrong
-   token and the result is quietly wrong. So it is checked here.               */
+/* SEGMENTS (2026-09-17). The engine places a returning beat by the distance
+   between its request id and a base id, in the P_REQ_ID_WIDTH-bit id space.
+   Until today the base was the id that opened the PASS, so a whole pass had to
+   fit in half the id space: 2 * S * (d/16) <= 2^P_REQ_ID_WIDTH, i.e. S <= 2048
+   at d = 128. That bound was never a property of the controller: an id only
+   has to be unique among the beats in flight, at most P_NMP_INFLIGHT_MAX = 128
+   of them. So a pass is now walked in SEGMENTS of at most LP_SEG_BLK blocks,
+   each one a separate job of the address generator, and the base id is taken
+   again at every segment boundary. Nothing else is reset across segments: the
+   token table, the output accumulators and the running max all keep going,
+   and a boundary costs one drain (outstanding == 0) of a few tens of cycles.
+   With LP_SEG_BLK = 2^(P_REQ_ID_WIDTH-1) every job that fitted before is still
+   one segment, so the earlier measurements are reproduced cycle for cycle.
+   The bound on S is now the channel capacity: 2 * S * (d/16) <= 2^24 blocks.
+   Below, LP_SEG_BLK is checked to be a multiple of the blocks per token, so no
+   token ever straddles a boundary.                                          */
+localparam int LP_SEG_BLK = 1 << ( P_REQ_ID_WIDTH - 1 );
+
 // synthesis translate_off
 initial begin
-    if ( P_REQ_ID_WIDTH < $clog2( 2 * P_NMP_MAX_SEQ_LEN * P_NMP_BLK_PER_ROW ) ) begin
-        $fatal(1, "nmp_head_engine: P_REQ_ID_WIDTH is %0d, needs at least %0d for S_max = %0d",
-               P_REQ_ID_WIDTH, $clog2( 2 * P_NMP_MAX_SEQ_LEN * P_NMP_BLK_PER_ROW ), P_NMP_MAX_SEQ_LEN);
+    if ( ( LP_SEG_BLK % P_NMP_BLK_PER_ROW ) != 0 ) begin
+        $fatal(1, "nmp_head_engine: LP_SEG_BLK = %0d is not a multiple of %0d blocks per token",
+               LP_SEG_BLK, P_NMP_BLK_PER_ROW);
+    end
+    if ( ( 2 * P_NMP_MAX_SEQ_LEN * P_NMP_BLK_PER_ROW ) > ( 1 << P_NMP_BLK_ADDR_WIDTH ) ) begin
+        $fatal(1, "nmp_head_engine: K and V for S_max = %0d do not fit in the channel (%0d blocks)",
+               P_NMP_MAX_SEQ_LEN, 1 << P_NMP_BLK_ADDR_WIDTH);
+    end
+    /* A head dimension with no row in the P_NMP_SCALE_Q32 table leaves the
+       constant at zero, which scales every score to zero and produces a
+       uniform softmax instead of an error. Catch it at elaboration.        */
+    if ( P_NMP_SCALE_Q32 == 32'h0000_0000 ) begin
+        $fatal(1, "nmp_head_engine: no P_NMP_SCALE_Q32 row for d = %0d - add it in nmp_accelerator.svh",
+               P_NMP_D_HEAD);
     end
 end
 // synthesis translate_on
@@ -161,40 +193,70 @@ logic                              ag_done;
 logic [P_NMP_INFLIGHT_WIDTH:0]     ag_outstanding;
 logic [P_REQ_ID_WIDTH-1:0]         ag_next_req_id;
 logic [1:0]                        credit_return;
+logic                              acc0;                        /* beat on PS0 accepted this cycle  */
+logic                              acc1;                        /* beat on PS1 accepted this cycle  */
+
+/*******************************/
+/* SEGMENTS OF A PASS          */
+/*******************************/
+logic [P_NMP_BLK_ADDR_WIDTH-1:0]   n_blk_in;                    /* 8 * seq_len_i, needed in S_IDLE   */
+logic [P_NMP_BLK_ADDR_WIDTH-1:0]   r_seg_base_off;              /* first block of the open segment   */
+logic [P_NMP_BLK_ADDR_WIDTH-1:0]   r_seg_n;                     /* blocks in the open segment        */
+logic [P_NMP_BLK_ADDR_WIDTH-1:0]   seg_end;                     /* r_seg_base_off + r_seg_n          */
+logic [P_NMP_BLK_ADDR_WIDTH-1:0]   seg_rem;                     /* blocks of the pass after seg_end  */
+logic [P_NMP_BLK_ADDR_WIDTH-1:0]   next_seg_n;
+logic                              seg_more;                    /* the pass goes on after this one   */
+logic                              seg_done;                    /* issued and returned, all of it    */
+logic                              r_pass_start;                /* one cycle: a PASS (not a segment) begins */
+
+assign n_blk_in   = { { (P_NMP_BLK_ADDR_WIDTH-P_NMP_SEQ_WIDTH-P_NMP_BLK_IDX_WIDTH) { 1'b0 } }, seq_len_i, { P_NMP_BLK_IDX_WIDTH { 1'b0 } } };
+assign seg_end    = r_seg_base_off + r_seg_n;
+assign seg_rem    = n_blk_pass - seg_end;
+assign seg_more   = ( seg_end < n_blk_pass );
+assign next_seg_n = ( seg_rem > P_NMP_BLK_ADDR_WIDTH'(LP_SEG_BLK) ) ? P_NMP_BLK_ADDR_WIDTH'(LP_SEG_BLK) : seg_rem;
+/* ~ag_start covers the one cycle between raising start and busy going high */
+assign seg_done   = ~ag_busy & ~ag_start & ( ag_outstanding == '0 );
 
 nmp_address_generator u_address_generator (
-    .clock_i            (clock_i),
-    .reset_ni           (reset_ni),
-    .start_i            (ag_start),
-    .base_blk_i         (ag_base_blk),
-    .n_blk_i            (n_blk_pass),
-    .busy_o             (ag_busy),
-    .done_o             (ag_done),
-    .credit_return_i    (credit_return),
-    .outstanding_o      (ag_outstanding),
-    .next_req_id_o      (ag_next_req_id),
-    .address_o          (address_o),
-    .request_o          (request_o),
-    .request_id_o       (request_id_o),
-    .request_valid_o    (request_valid_o),
-    .request_picked_i   (request_picked_i),
-    .stall_credit_cnt_o (stall_credit_cnt_o),
-    .wait_picked_cnt_o  (wait_picked_cnt_o)
+    .clock_i             (clock_i),
+    .reset_ni            (reset_ni),
+    .start_i             (ag_start),
+    .base_blk_i          (ag_base_blk),
+    .n_blk_i             (r_seg_n),                               /* one SEGMENT, not the pass */
+    .busy_o              (ag_busy),
+    .done_o              (ag_done),
+    .credit_ps0_i        (acc0),                                  /* a beat of PS0 consumed this cycle */
+    .credit_ps1_i        (acc1),
+    .outstanding_o       (ag_outstanding),
+    .next_req_id_o       (ag_next_req_id),
+    .address_ps0_o       (address_ps0_o),
+    .request_ps0_o       (request_ps0_o),
+    .request_id_ps0_o    (request_id_ps0_o),
+    .request_valid_ps0_o (request_valid_ps0_o),
+    .request_ready_ps0_i (request_ready_ps0_i),
+    .address_ps1_o       (address_ps1_o),
+    .request_ps1_o       (request_ps1_o),
+    .request_id_ps1_o    (request_id_ps1_o),
+    .request_valid_ps1_o (request_valid_ps1_o),
+    .request_ready_ps1_i (request_ready_ps1_i),
+    .stall_credit_cnt_o  (stall_credit_cnt_o),
+    .wait_picked_cnt_o   (wait_picked_cnt_o)
 );
 
-assign write_data_o = { P_DATA_WIDTH { 1'b0 } };                 /* v1: no writes */
+assign write_data_ps0_o = { P_DATA_WIDTH { 1'b0 } };             /* v1: no writes */
+assign write_data_ps1_o = { P_DATA_WIDTH { 1'b0 } };
 
 /*******************************/
 /* BEAT DECODE (per PS)        */
 /*******************************/
-/* A returned beat belongs to the open pass if its offset (id - base id) is
-   inside [0, n_blk) and on the PS its parity says. Anything else is dropped. */
+/* A returned beat belongs to the open SEGMENT if its offset (id - base id) is
+   inside [0, r_seg_n) and on the PS its parity says. Anything else is dropped.
+   Its position in the pass is r_seg_base_off + offset.                      */
 logic [P_REQ_ID_WIDTH-1:0]         r_base_req_id;
 logic                              r_pass_open;                 /* accept returns                   */
 logic [P_REQ_ID_WIDTH-1:0]         off0;                        /* beat offset PS0                  */
 logic [P_REQ_ID_WIDTH-1:0]         off1;                        /* beat pffset PS1                  */
-logic                              acc0;                        /* beat on PS0 accepted this cycle  */
-logic                              acc1;                        /* beat on PS1 accepted this cycle  */
+/* acc0 / acc1 are declared above the address generator: it needs them as credits */
 
 logic [P_NMP_SEQ_WIDTH-1:0]        tok0;                        /* What token on PS0 */
 logic [P_NMP_SEQ_WIDTH-1:0]        tok1;                        /* What token on PS1 */
@@ -206,21 +268,41 @@ logic                              drop1;
 assign off0  = rd_data_req_id_ps0_i - r_base_req_id;
 assign off1  = rd_data_req_id_ps1_i - r_base_req_id;
 
+/* The offset lives in the P_REQ_ID_WIDTH space and wraps there on purpose: a
+   beat left over from the previous segment or pass comes back with an id
+   below the base, the subtraction wraps, and the offset lands far past the
+   window. That is why a segment is at most half the id space. (A segment is
+   also drained before the next one starts, so such a beat cannot in fact
+   exist; the wrap is a second line of defence.)
+   r_seg_n is P_NMP_BLK_ADDR_WIDTH wide, so zero extend the offset before
+   comparing.                                                                */
+logic [P_NMP_BLK_ADDR_WIDTH-1:0]   off0_ext;
+logic [P_NMP_BLK_ADDR_WIDTH-1:0]   off1_ext;
+logic [P_NMP_BLK_ADDR_WIDTH-1:0]   off0_abs;                    /* position in the PASS             */
+logic [P_NMP_BLK_ADDR_WIDTH-1:0]   off1_abs;
+
+assign off0_ext = { { (P_NMP_BLK_ADDR_WIDTH-P_REQ_ID_WIDTH) { 1'b0 } }, off0 };
+assign off1_ext = { { (P_NMP_BLK_ADDR_WIDTH-P_REQ_ID_WIDTH) { 1'b0 } }, off1 };
+/* r_seg_base_off is a multiple of LP_SEG_BLK and the offset is below it, so
+   this add has no carry: the tool reduces it to wires.                      */
+assign off0_abs = r_seg_base_off + off0_ext;
+assign off1_abs = r_seg_base_off + off1_ext;
+
 /* Check if the beat can be accepted */
-assign acc0  = rd_data_valid_ps0_i & r_pass_open & ( off0[P_NMP_BLK_ADDR_WIDTH-1:0] < n_blk_pass ) & ( off0[0] == 1'b0 );
-assign acc1  = rd_data_valid_ps1_i & r_pass_open & ( off1[P_NMP_BLK_ADDR_WIDTH-1:0] < n_blk_pass ) & ( off1[0] == 1'b1 );
+assign acc0  = rd_data_valid_ps0_i & r_pass_open & ( off0_ext < r_seg_n ) & ( off0[0] == 1'b0 );
+assign acc1  = rd_data_valid_ps1_i & r_pass_open & ( off1_ext < r_seg_n ) & ( off1[0] == 1'b1 );
 
 /* Beat dropped */
 assign drop0 = rd_data_valid_ps0_i & ~acc0;
 assign drop1 = rd_data_valid_ps1_i & ~acc1;
 
-/* Actual token */
-assign tok0  = off0[P_NMP_BLK_IDX_WIDTH +: P_NMP_SEQ_WIDTH];
-assign tok1  = off1[P_NMP_BLK_IDX_WIDTH +: P_NMP_SEQ_WIDTH];
+/* Actual token, counted from the start of the PASS */
+assign tok0  = off0_abs[P_NMP_BLK_IDX_WIDTH +: P_NMP_SEQ_WIDTH];
+assign tok1  = off1_abs[P_NMP_BLK_IDX_WIDTH +: P_NMP_SEQ_WIDTH];
 
 /* Actual block */
-assign blk0  = off0[P_NMP_BLK_IDX_WIDTH-1:0];
-assign blk1  = off1[P_NMP_BLK_IDX_WIDTH-1:0];
+assign blk0  = off0_abs[P_NMP_BLK_IDX_WIDTH-1:0];
+assign blk1  = off1_abs[P_NMP_BLK_IDX_WIDTH-1:0];
 
 /* Credit to the address generator */
 assign credit_return = { 1'b0, acc0 } + { 1'b0, acc1 };
@@ -297,7 +379,7 @@ always @ ( posedge clock_i or negedge reset_ni ) begin
         r_b1_tok   <= tok1;
         r_b1_blk   <= blk1;
         r_b1_q     <= r_q[blk1];
-        if ( ag_start ) begin
+        if ( r_pass_start ) begin                                /* a PASS, not a segment */
             r_beats_accepted <= { P_NMP_BLK_ADDR_WIDTH { 1'b0 } };
         end
         else begin
@@ -456,36 +538,83 @@ localparam int                 LP_SCORE_W     = 32;                             
 localparam int                 LP_PROD_W      = P_NMP_ACC_W + 33;                                /* 97: no wrap possible          */
 localparam int                 LP_SCORE_SHIFT = P_NMP_ACC_FRAC + LP_SCALE_FRAC - LP_SCORE_FRAC;  /* 32 + 32 - 16 = 48            */
 
-logic signed [LP_PROD_W-1:0]   score_prod;                                                       /* Q32.64, exact                 */
+/* 2026-09-13: this was one always_comb - multiply, align, saturation check and
+   clamp - feeding a single register. All of it in one cycle means a 64x33
+   multiply in one cycle, and a DSP48 only does 27x18: Vivado chains three of
+   them with nothing in between, so the three delays add up. 3.386 ns of pure
+   logic, 79 % of the worst path, the critical path of the whole engine once
+   the output accumulator was fixed.
+   Now it is three stages. A DSP can only use its own internal registers if the
+   RTL has a register in the matching place, and stage 1 exists exactly to give
+   the multiplier one.
+   This costs latency, not throughput: the stages are a conveyor, one score
+   still leaves per cycle, and in practice a score is produced once every 8
+   beats so the pipe is mostly empty. r_scores_written counts on
+   dp_score_valid, which is still the LAST stage, so the exit condition of
+   S_PASS_K is unchanged - when all S scores have been counted they have all
+   left the pipe already.                                                     */
+
+/* stage 1: the exact product and nothing else */
+logic signed [LP_PROD_W-1:0]   s1_prod;                                                          /* Q32.64, exact                 */
+logic                          s1_valid;
+logic [P_NMP_SEQ_WIDTH-1:0]    s1_tok;
+
+/* stage 2: aligned to 16 fractional bits, and the saturation verdict. Only the
+   33 bits the clamp actually reads are kept, not the whole 97-bit word.      */
+logic signed [LP_SCORE_W-1:0]  s2_low;                                                           /* Q15.16 if it fits             */
+logic                          s2_neg;                                                           /* sign of the aligned value     */
+logic                          s2_sat;                                                           /* s' did not fit in 32 bits     */
+logic                          s2_valid;
+logic [P_NMP_SEQ_WIDTH-1:0]    s2_tok;
+
 logic signed [LP_PROD_W-1:0]   score_shifted;                                                    /* Q_.16, value in the low bits  */
+logic                          score_sat;
 logic signed [LP_SCORE_W-1:0]  score_scaled;                                                     /* Q15.16, goes to the buffer    */
-logic                          score_sat;                                                        /* s' did not fit in 32 bits     */
 
-always_comb begin : scaling_score
-
-    /* Exact product: 64-bit signed accumulator by the 33-bit signed constant */
-    score_prod    = tt_score_acc * LP_SCALE;
-
-    /* Back to 16 fractional bits. Arithmetic shift: the sign extends itself  */
-    score_shifted = score_prod >>> LP_SCORE_SHIFT;
-
-    /* The value fits in a 32-bit signed word only when every bit above the
-       sign position is a copy of it: all ones, or all zeros                  */
-    score_sat     = ~( ( &score_shifted[LP_PROD_W-1:LP_SCORE_W-1] ) | ( ~|score_shifted[LP_PROD_W-1:LP_SCORE_W-1] ) );
-
-    /* Clamp instead of wrapping: a wrapped score would silently reorder the
-       softmax, a clamped one only flattens the tail and raises the flag      */
-    if ( score_sat ) begin
-        score_scaled = score_shifted[LP_PROD_W-1] ? 32'sh8000_0000 : 32'sh7FFF_FFFF;
+always @ ( posedge clock_i or negedge reset_ni ) begin
+    if ( reset_ni == 1'b0 ) begin
+        s1_prod  <= { LP_PROD_W { 1'b0 } };
+        s1_valid <= 1'b0;
+        s1_tok   <= { P_NMP_SEQ_WIDTH { 1'b0 } };
     end
     else begin
-        score_scaled = score_shifted[LP_SCORE_W-1:0];
+        /* Exact product: 64-bit signed accumulator by the 33-bit signed constant */
+        s1_prod  <= tt_score_acc * LP_SCALE;
+        s1_valid <= tt_score_valid;
+        s1_tok   <= tt_score_tok;
     end
-
 end
 
+/* Back to 16 fractional bits. Arithmetic shift: the sign extends itself.
+   The value fits in a 32-bit signed word only when every bit above the sign
+   position is a copy of it: all ones, or all zeros.                          */
+assign score_shifted = s1_prod >>> LP_SCORE_SHIFT;
+assign score_sat     = ~( ( &score_shifted[LP_PROD_W-1:LP_SCORE_W-1] ) | ( ~|score_shifted[LP_PROD_W-1:LP_SCORE_W-1] ) );
+
+always @ ( posedge clock_i or negedge reset_ni ) begin
+    if ( reset_ni == 1'b0 ) begin
+        s2_low   <= { LP_SCORE_W { 1'b0 } };
+        s2_neg   <= 1'b0;
+        s2_sat   <= 1'b0;
+        s2_valid <= 1'b0;
+        s2_tok   <= { P_NMP_SEQ_WIDTH { 1'b0 } };
+    end
+    else begin
+        s2_low   <= score_shifted[LP_SCORE_W-1:0];
+        s2_neg   <= score_shifted[LP_PROD_W-1];
+        s2_sat   <= score_sat;
+        s2_valid <= s1_valid;
+        s2_tok   <= s1_tok;
+    end
+end
+
+/* Clamp instead of wrapping: a wrapped score would silently reorder the
+   softmax, a clamped one only flattens the tail and raises the flag          */
+assign score_scaled = s2_sat ? ( s2_neg ? 32'sh8000_0000 : 32'sh7FFF_FFFF )
+                             : s2_low;
+
 /**************************************************************************/
-/* SCORE: one register stage, into the buffer, running maximum m'         */
+/* SCORE: stage 3, into the buffer, running maximum m'                    */
 /**************************************************************************/
 logic                              dp_score_valid;
 logic signed [P_NMP_SEQ_WIDTH-1:0] dp_score_tok;
@@ -501,8 +630,8 @@ always @ ( posedge clock_i or negedge reset_ni ) begin
         dp_score       <= { LP_SCORE_W { 1'b0 } };
     end
     else begin
-        dp_score_valid <= tt_score_valid;
-        dp_score_tok   <= tt_score_tok;
+        dp_score_valid <= s2_valid;
+        dp_score_tok   <= s2_tok;
         dp_score       <= score_scaled;
     end
 end
@@ -578,17 +707,44 @@ end
 /*******************************/
 /* 128 accumulators converted to fp32 and streamed out as they are: no
    division, so no divider and no `real` anywhere in the datapath.        */
+/* 2026-09-13: nmp_output_acc now registers rd_acc_o, so a read takes a cycle.
+   The loop is therefore split in two halves that run in the same cycle:
+     - the issue side puts r_out_idx on oa_rd_idx and bumps it;
+     - the return side takes the word asked for in the PREVIOUS cycle, which is
+       what r_out_rd_v / r_out_rd_idx carry, converts it and drives o_o.
+   The index that comes out with o_valid_o is r_out_rd_idx, NOT r_out_idx: the
+   latter has already moved on. The whole stream costs one cycle more than
+   before (130 instead of 129 per head).                                    */
 logic                              r_out_busy;
 logic [P_NMP_OUT_IDX_WIDTH:0]      r_out_idx;
 logic                              r_out_done;
+logic                              r_out_rd_v;                  /* a read is coming back this cycle  */
+logic [P_NMP_OUT_IDX_WIDTH-1:0]    r_out_rd_idx;                /* which element it is               */
+/* 2026-09-18: the Q31.32 -> fp32 conversion was the critical path (20 logic
+   levels). It is now cut in two registered halves: r_oc_* holds the first
+   half (sign, magnitude, leading one), o_o gets the second. o_valid_o comes
+   one cycle later than before; done_o already waits for the last read to
+   return and is not affected. l_o goes through the same two halves.        */
+logic                              r_oc_v;
+logic [P_NMP_OUT_IDX_WIDTH-1:0]    r_oc_idx;
+t_nmp_fp32_half                    r_oc_h;
+logic                              r_lc_v;
+t_nmp_fp32_half                    r_lc_h;
 
 assign oa_rd_idx = r_out_idx[P_NMP_OUT_IDX_WIDTH-1:0];
 
 always @ ( posedge clock_i or negedge reset_ni ) begin
     if ( reset_ni == 1'b0 ) begin
-        r_out_busy <= 1'b0;
-        r_out_idx  <= { P_NMP_OUT_IDX_WIDTH+1 { 1'b0 } };
-        r_out_done <= 1'b0;
+        r_out_busy   <= 1'b0;
+        r_out_idx    <= { P_NMP_OUT_IDX_WIDTH+1 { 1'b0 } };
+        r_out_done   <= 1'b0;
+        r_out_rd_v   <= 1'b0;
+        r_out_rd_idx <= { P_NMP_OUT_IDX_WIDTH { 1'b0 } };
+        r_oc_v      <= 1'b0;
+        r_oc_idx    <= { P_NMP_OUT_IDX_WIDTH { 1'b0 } };
+        r_oc_h      <= '0;
+        r_lc_v      <= 1'b0;
+        r_lc_h      <= '0;
         o_valid_o   <= 1'b0;
         o_idx_o     <= { P_NMP_OUT_IDX_WIDTH { 1'b0 } };
         o_o         <= { P_NMP_F32_WIDTH { 1'b0 } };
@@ -596,28 +752,54 @@ always @ ( posedge clock_i or negedge reset_ni ) begin
         m_o         <= { 32 { 1'b0 } };
     end
     else begin
-        o_valid_o  <= 1'b0;
         r_out_done <= 1'b0;
+        r_oc_v     <= 1'b0;
+        r_lc_v     <= 1'b0;
+        /* second half of the conversion, one cycle after the first */
+        o_valid_o <= r_oc_v;
+        if ( r_oc_v ) begin
+            o_idx_o <= r_oc_idx;
+            o_o     <= f_nmp_acc_to_fp32_h2( r_oc_h );          /* o_tilde, not normalised */
+        end
+        if ( r_lc_v ) begin
+            l_o     <= f_nmp_acc_to_fp32_h2( r_lc_h );
+        end
         if ( r_state == S_OUTPUT && ~r_out_busy && ~r_out_done ) begin
             r_out_busy <= 1'b1;
             r_out_idx  <= { P_NMP_OUT_IDX_WIDTH+1 { 1'b0 } };
+            r_out_rd_v <= 1'b0;
             /* l and m are final by now and do not change for the rest of the
-               job: latch them once here, one cycle before the first o_valid_o.
-               r_l is Q13.31 while f_nmp_acc_to_fp32 reads a Q31.32 word, so it
+               job: latch them once here, two cycles before the first o_valid_o.
+               r_l is Q13.31 while the conversion reads a Q31.32 word, so it
                is doubled on the way in - otherwise l would come out halved.    */
-            l_o        <= f_nmp_acc_to_fp32( { { (P_NMP_ACC_W-LP_L_W-1) { 1'b0 } }, r_l, 1'b0 } );
+            r_lc_v     <= 1'b1;
+            r_lc_h     <= f_nmp_acc_to_fp32_h1( { { (P_NMP_ACC_W-LP_L_W-1) { 1'b0 } }, r_l, 1'b0 } );
             m_o        <= r_max;
         end
         else if ( r_out_busy ) begin
+
+            /* issue side: ask for the next element */
             if ( r_out_idx == P_NMP_D_HEAD ) begin
-                r_out_busy <= 1'b0;
-                r_out_done <= 1'b1;
+                r_out_rd_v <= 1'b0;
             end
             else begin
-                o_valid_o  <= 1'b1;
-                o_idx_o    <= r_out_idx[P_NMP_OUT_IDX_WIDTH-1:0];
-                o_o        <= f_nmp_acc_to_fp32(oa_rd_acc);     /* o_tilde, not normalised */
-                r_out_idx  <= r_out_idx + 1'b1;
+                r_out_rd_v   <= 1'b1;
+                r_out_rd_idx <= r_out_idx[P_NMP_OUT_IDX_WIDTH-1:0];
+                r_out_idx    <= r_out_idx + 1'b1;
+            end
+
+            /* return side: oa_rd_acc holds the element asked for last cycle;
+               first half of the conversion here, second half above         */
+            if ( r_out_rd_v ) begin
+                r_oc_v   <= 1'b1;
+                r_oc_idx <= r_out_rd_idx;
+                r_oc_h   <= f_nmp_acc_to_fp32_h1( oa_rd_acc );
+            end
+
+            /* done only once the last element has actually come back */
+            if ( r_out_idx == P_NMP_D_HEAD && ~r_out_rd_v ) begin
+                r_out_busy <= 1'b0;
+                r_out_done <= 1'b1;
             end
         end
     end
@@ -649,11 +831,15 @@ always @ ( posedge clock_i or negedge reset_ni ) begin
         r_max_init       <= 1'b0;
         r_scores_written <= { P_NMP_SEQ_WIDTH { 1'b0 } };
         r_drain          <= 4'd0;
+        r_seg_base_off   <= { P_NMP_BLK_ADDR_WIDTH { 1'b0 } };
+        r_seg_n          <= { P_NMP_BLK_ADDR_WIDTH { 1'b0 } };
+        r_pass_start     <= 1'b0;
         busy_o           <= 1'b0;
         done_o           <= 1'b0;
     end
     else begin
         ag_start       <= 1'b0;
+        r_pass_start   <= 1'b0;
         tt_clear       <= 1'b0;
         oa_clear       <= 1'b0;
         done_o         <= 1'b0;
@@ -668,7 +854,10 @@ always @ ( posedge clock_i or negedge reset_ni ) begin
                     r_seq_len        <= seq_len_i;
                     ag_base_blk      <= base_k_blk_i;
                     ag_start         <= 1'b1;                    /* generator latches base/n on the next edge */
-                    r_base_req_id    <= ag_next_req_id;          /* id of the first request of the pass       */
+                    r_pass_start     <= 1'b1;
+                    r_seg_base_off   <= { P_NMP_BLK_ADDR_WIDTH { 1'b0 } };
+                    r_seg_n          <= ( n_blk_in > P_NMP_BLK_ADDR_WIDTH'(LP_SEG_BLK) ) ? P_NMP_BLK_ADDR_WIDTH'(LP_SEG_BLK) : n_blk_in;
+                    r_base_req_id    <= ag_next_req_id;          /* id of the first request of the segment    */
                     r_pass_open      <= 1'b1;
                     tt_clear         <= 1'b1;
                     oa_clear         <= 1'b1;
@@ -680,6 +869,14 @@ always @ ( posedge clock_i or negedge reset_ni ) begin
             end
 
             S_PASS_K: begin
+                /* next segment: only once this one is fully issued AND returned */
+                if ( r_pass_open && seg_done && seg_more ) begin
+                    r_seg_base_off <= seg_end;
+                    r_seg_n        <= next_seg_n;
+                    ag_base_blk    <= ag_base_blk + r_seg_n;
+                    ag_start       <= 1'b1;
+                    r_base_req_id  <= ag_next_req_id;
+                end
                 /* scores arrive one per cycle at most; keep the running maximum */
                 if ( dp_score_valid ) begin
                     r_scores_written <= r_scores_written + 1'b1;
@@ -712,16 +909,26 @@ always @ ( posedge clock_i or negedge reset_ni ) begin
                 /* leave only when every p_t is back in the buffer: the three
                    stages of nmp_exp2 are still full when the last read goes out */
                 if ( r_p_written == r_seq_len ) begin
-                    ag_base_blk   <= r_base_v_blk;
-                    ag_start      <= 1'b1;
-                    r_base_req_id <= ag_next_req_id;
-                    r_pass_open   <= 1'b1;
-                    r_drain       <= 4'd0;
-                    r_state       <= S_PASS_V;
+                    ag_base_blk    <= r_base_v_blk;
+                    ag_start       <= 1'b1;
+                    r_pass_start   <= 1'b1;
+                    r_seg_base_off <= { P_NMP_BLK_ADDR_WIDTH { 1'b0 } };
+                    r_seg_n        <= ( n_blk_pass > P_NMP_BLK_ADDR_WIDTH'(LP_SEG_BLK) ) ? P_NMP_BLK_ADDR_WIDTH'(LP_SEG_BLK) : n_blk_pass;
+                    r_base_req_id  <= ag_next_req_id;
+                    r_pass_open    <= 1'b1;
+                    r_drain        <= 4'd0;
+                    r_state        <= S_PASS_V;
                 end
             end
 
             S_PASS_V: begin
+                if ( r_pass_open && seg_done && seg_more ) begin
+                    r_seg_base_off <= seg_end;
+                    r_seg_n        <= next_seg_n;
+                    ag_base_blk    <= ag_base_blk + r_seg_n;
+                    ag_start       <= 1'b1;
+                    r_base_req_id  <= ag_next_req_id;
+                end
                 /* all beats accepted, then let the pipeline finish */
                 if ( r_beats_accepted == n_blk_pass && ~ag_start ) begin
                     r_drain <= r_drain + 1'b1;
@@ -757,6 +964,11 @@ end
 /*******************************/
 /* STATISTICS                  */
 /*******************************/
+/* NMP_NO_STATS (synthesis only, set by scripts/*_nmp_ooc.tcl): the nine 32-bit
+   counters read by the testbench are tied to zero and their logic is not
+   built. arith_overflow_o is a functional flag and is always built.
+   Simulation never defines NMP_NO_STATS: the sim path below is unchanged. */
+`ifndef NMP_NO_STATS
 always @ ( posedge clock_i or negedge reset_ni ) begin
     if ( reset_ni == 1'b0 ) begin
         cyc_pass_k_o     <= 32'd0;
@@ -802,6 +1014,29 @@ always @ ( posedge clock_i or negedge reset_ni ) begin
     end
 end
 
+`else
+assign cyc_pass_k_o  = 32'd0;
+assign cyc_softmax_o = 32'd0;
+assign cyc_pass_v_o  = 32'd0;
+assign cyc_total_o   = 32'd0;
+assign starve_cnt_o  = 32'd0;
+assign n_beats_o     = 32'd0;
+assign n_dropped_o   = 32'd0;
+always @ ( posedge clock_i or negedge reset_ni ) begin
+    if ( reset_ni == 1'b0 ) begin
+        arith_overflow_o <= 1'b0;
+    end
+    else begin
+        if ( r_state == S_IDLE && start_i ) begin
+            arith_overflow_o <= 1'b0;
+        end
+        else if ( r_state != S_IDLE && ( la0_overflow || la1_overflow || tt_queue_overflow ) ) begin
+            arith_overflow_o <= 1'b1;
+        end
+    end
+end
+`endif
+
 `ifdef DEBUG
 always @ ( posedge clock_i ) begin
     if ( reset_ni == 1'b1 ) begin
@@ -809,14 +1044,16 @@ always @ ( posedge clock_i ) begin
             $display("[ NMP ENGINE ]: start S=%0d base_k=%0d base_v=%0d at %0t", seq_len_i, base_k_blk_i, base_v_blk_i, $time);
         end
         if ( drop0 ) begin
-            $display("[ NMP ENGINE ]: DROPPED PS0 id %0d (offset %0d, window %0d, base %0d) at %0t", rd_data_req_id_ps0_i, off0, n_blk_pass, r_base_req_id, $time);
+            $display("[ NMP ENGINE ]: DROPPED PS0 id %0d (offset %0d, window %0d, base %0d) at %0t", rd_data_req_id_ps0_i, off0, r_seg_n, r_base_req_id, $time);
         end
         if ( drop1 ) begin
-            $display("[ NMP ENGINE ]: DROPPED PS1 id %0d (offset %0d, window %0d, base %0d) at %0t", rd_data_req_id_ps1_i, off1, n_blk_pass, r_base_req_id, $time);
+            $display("[ NMP ENGINE ]: DROPPED PS1 id %0d (offset %0d, window %0d, base %0d) at %0t", rd_data_req_id_ps1_i, off1, r_seg_n, r_base_req_id, $time);
         end
-        if ( tt_score_valid && score_sat ) begin
-            $display("[ NMP ENGINE ]: WARNING score of token %0d saturated (acc 0x%016x) at %0t",
-                     tt_score_tok, tt_score_acc, $time);
+        /* the verdict now lives in stage 2, so pair it with stage 2's token:
+           tt_score_acc is two stages upstream and no longer the right one     */
+        if ( s2_valid && s2_sat ) begin
+            $display("[ NMP ENGINE ]: WARNING score of token %0d saturated (aligned 0x%08x, neg %0d) at %0t",
+                     s2_tok, s2_low, s2_neg, $time);
         end
         if ( r_state == S_PASS_K && r_scores_written == r_seq_len && ~dp_score_valid ) begin
             $display("[ NMP ENGINE ]: pass K done after %0d cycles, max=%f (0x%08x, Q15.16) at %0t",

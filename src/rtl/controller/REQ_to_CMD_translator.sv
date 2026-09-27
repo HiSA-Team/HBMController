@@ -13,6 +13,13 @@ module REQ_to_CMD_translator (
     input [P_ROW_ADDR_WIDTH-1 : 0]    row_address,
     input                             request_valid,
     output                            request_picked,
+    /* 2026-09-15: same-cycle ready for the two-lane front end. High when a
+       request presented NOW would be taken on this edge - it is exactly the
+       condition the two accepting branches below already test (queue empty),
+       exposed as a wire instead of being discovered one cycle later through
+       request_picked. Pure state, no dependence on request_valid. Nothing
+       else in this module changed.                                          */
+    output                            request_ready,
    
     /* Bank Scheduler interface */
     input                             cmd_picked,
@@ -50,6 +57,7 @@ reg [INDEX_QUEUE_WIDTH   : 0] queue_cnt;
 
 reg r_request_picked;
 assign request_picked = r_request_picked;
+assign request_ready  = ( queue_cnt == '0 );
 
 /* Actual active row */
 reg [P_ROW_ADDR_WIDTH : 0]    actual_row_open;

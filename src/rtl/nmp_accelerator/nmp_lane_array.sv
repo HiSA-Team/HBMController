@@ -25,7 +25,7 @@
 /*   (so that sig * 2^(exp - 10) = p_fixed * 2^-31).                          */
 /*                                                                            */
 /* Pipeline: stage 0 registers the inputs, stage 1 decodes and multiplies,    */
-/* stage 2 aligns, stage 3 reduces (K) - 4 cycles from input to output.       */
+/* stage 2 aligns, stage 3a/3b reduce (K) - 5 cycles from input to output.    */
 /******************************************************************************/
 
 module nmp_lane_array (
@@ -41,7 +41,7 @@ module nmp_lane_array (
     input  logic [P_DATA_WIDTH-1:0]           q_chunk_i,        /* q[16j .. 16j+15] (K mode)             */
     input  logic [P_NMP_P_FIXED_W-1:0]        p_fixed_i,        /* p_t as Q1.31 (V mode)                 */
 
-    /* Output, 4 cycles later */
+    /* Output, 5 cycles later */
     output logic                                       out_valid_o,
     output logic [P_NMP_SEQ_WIDTH-1:0]                 out_tok_o,
     output logic [P_NMP_BLK_IDX_WIDTH-1:0]             out_blk_o,
@@ -203,7 +203,51 @@ always @ ( posedge clock_i or negedge reset_ni ) begin
 end
 
 /*********************************************/
-/* STAGE 3: reduction (K) / pass-through (V) */
+/* STAGE 3a: partial reduction, 16 -> 4      */
+/*********************************************/
+/* 2026-09-18 (timing): the 16-term 64-bit sum was a 17-level path. It is now
+   4 sums of 4 terms here and one sum of 4 in stage 3b: one cycle more of
+   latency (5 from input to output), same modular-integer result bit for bit. */
+logic                                          r3_valid;
+logic [P_NMP_SEQ_WIDTH-1:0]                    r3_tok;
+logic [P_NMP_BLK_IDX_WIDTH-1:0]                r3_blk;
+logic                                          r3_mode_v;
+logic [4*P_NMP_ACC_W-1:0]                      r3_part;        /* 4 partial sums of 4 lanes each */
+logic [P_NMP_ELEM_PER_BEAT*P_NMP_ACC_W-1:0]    r3_prod;
+logic                                          r3_overflow;
+
+always @ ( posedge clock_i or negedge reset_ni ) begin
+    if ( reset_ni == 1'b0 ) begin
+        r3_valid    <= 1'b0;
+        r3_tok      <= { P_NMP_SEQ_WIDTH { 1'b0 } };
+        r3_blk      <= { P_NMP_BLK_IDX_WIDTH { 1'b0 } };
+        r3_mode_v   <= 1'b0;
+        r3_part     <= { 4*P_NMP_ACC_W { 1'b0 } };
+        r3_prod     <= { P_NMP_ELEM_PER_BEAT*P_NMP_ACC_W { 1'b0 } };
+        r3_overflow <= 1'b0;
+    end
+    else begin
+        logic signed [P_NMP_ACC_W-1:0] psum;
+        logic signed [P_NMP_ACC_W-1:0] term;
+        r3_valid    <= r2_valid;
+        r3_tok      <= r2_tok;
+        r3_blk      <= r2_blk;
+        r3_mode_v   <= r2_mode_v;
+        r3_overflow <= r2_overflow;
+        r3_prod     <= r2_aligned;
+        for ( integer g = 0; g < 4; g = g + 1 ) begin
+            psum = { P_NMP_ACC_W { 1'b0 } };
+            for ( integer i = 0; i < 4; i = i + 1 ) begin
+                term = r2_aligned[(4*g+i)*P_NMP_ACC_W +: P_NMP_ACC_W];
+                psum = psum + term;
+            end
+            r3_part[g*P_NMP_ACC_W +: P_NMP_ACC_W] <= psum;
+        end
+    end
+end
+
+/*********************************************/
+/* STAGE 3b: final reduction (K) / pass-through (V) */
 /*********************************************/
 always @ ( posedge clock_i or negedge reset_ni ) begin
     if ( reset_ni == 1'b0 ) begin
@@ -218,20 +262,20 @@ always @ ( posedge clock_i or negedge reset_ni ) begin
     else begin
         logic signed [P_NMP_ACC_W-1:0] sum;
         logic signed [P_NMP_ACC_W-1:0] term;
-        out_valid_o  <= r2_valid;
-        out_tok_o    <= r2_tok;
-        out_blk_o    <= r2_blk;
-        out_mode_v_o <= r2_mode_v;
-        if ( r2_overflow ) begin
+        out_valid_o  <= r3_valid;
+        out_tok_o    <= r3_tok;
+        out_blk_o    <= r3_blk;
+        out_mode_v_o <= r3_mode_v;
+        if ( r3_overflow ) begin
             overflow_o <= 1'b1;                                          /* sticky */
         end
         sum = { P_NMP_ACC_W { 1'b0 } };
-        for ( integer i = 0; i < P_NMP_ELEM_PER_BEAT; i = i + 1 ) begin
-            term = r2_aligned[i*P_NMP_ACC_W +: P_NMP_ACC_W];
-            sum  = sum + term;                                            /* integer tree, written as a chain: same result */
+        for ( integer g = 0; g < 4; g = g + 1 ) begin
+            term = r3_part[g*P_NMP_ACC_W +: P_NMP_ACC_W];
+            sum  = sum + term;
         end
         partial_o <= sum;
-        prod_o    <= r2_aligned;
+        prod_o    <= r3_prod;
     end
 end
 

@@ -50,7 +50,7 @@ module nmp_head_engine_tb(
     localparam int    MAX_BLK       = MAX_S * P_NMP_BLK_PER_ROW;
     // Block index of the two regions (even, 8-aligned): K at row 0, V 2 MiB later
     localparam logic [P_NMP_BLK_ADDR_WIDTH-1:0] BASE_K_BLK = 24'h000000;
-    localparam logic [P_NMP_BLK_ADDR_WIDTH-1:0] BASE_V_BLK = 24'h010000;
+    localparam logic [P_NMP_BLK_ADDR_WIDTH-1:0] BASE_V_BLK = 24'h800000;   /* half the channel: K may grow to 2^23 blocks */
     // Idle cycles between the preload and the start of the engine
     localparam int    SETTLE_CYCLES = 500;
     // Relative tolerance on o_h. Everything up to the accumulators is integer and bit exact
@@ -99,12 +99,19 @@ end
 ////////////////////////////////////////////////////////////////////////////////
 logic clk_450 [0:N_CHANNELS-1];
 
-logic [31:0]         input_address        [0:N_CHANNELS-1];
-logic [255:0]        input_data           [0:N_CHANNELS-1];
-logic [1:0]          input_request        [0:N_CHANNELS-1];
-logic                request_valid        [0:N_CHANNELS-1];
-logic [REQ_ID_W-1:0] request_id           [0:N_CHANNELS-1];
-wire                 request_picked       [0:N_CHANNELS-1];
+// Port v2: two lanes per channel, one per pseudo-channel, same-cycle ready
+logic [31:0]         req_address_ps0      [0:N_CHANNELS-1];
+logic [1:0]          req_request_ps0      [0:N_CHANNELS-1];
+logic [255:0]        req_write_data_ps0   [0:N_CHANNELS-1];
+logic [REQ_ID_W-1:0] req_id_ps0           [0:N_CHANNELS-1];
+logic                req_valid_ps0        [0:N_CHANNELS-1];
+wire                 req_ready_ps0        [0:N_CHANNELS-1];
+logic [31:0]         req_address_ps1      [0:N_CHANNELS-1];
+logic [1:0]          req_request_ps1      [0:N_CHANNELS-1];
+logic [255:0]        req_write_data_ps1   [0:N_CHANNELS-1];
+logic [REQ_ID_W-1:0] req_id_ps1           [0:N_CHANNELS-1];
+logic                req_valid_ps1        [0:N_CHANNELS-1];
+wire                 req_ready_ps1        [0:N_CHANNELS-1];
 wire                 reset_hbm_controller [0:N_CHANNELS-1];
 wire                 hbm_cattrip_output;
 
@@ -122,38 +129,43 @@ wire ch0_clk = clk_450[0];
 ////////////////////////////////////////////////////////////////////////////////
 logic                tb_owns_port;
 
+// Testbench driver: one request at a time, on the lane of its pseudo-channel
 logic [31:0]         tb_address;
 logic [255:0]        tb_data;
 logic [1:0]          tb_request;
 logic                tb_request_valid;
 logic [REQ_ID_W-1:0] tb_request_id;
+wire                 tb_lane      = tb_address[2];                 // policy 1: PS = a[2]
+wire                 tb_ready     = tb_lane ? req_ready_ps1[0] : req_ready_ps0[0];
+wire                 tb_accepted  = tb_owns_port & tb_request_valid & tb_ready;
 
-logic [31:0]         eng_address;
-logic [1:0]          eng_request;
-logic [255:0]        eng_write_data;
-logic [REQ_ID_W-1:0] eng_request_id;
-logic                eng_request_valid;
+logic [31:0]         eng_address_ps0,  eng_address_ps1;
+logic [1:0]          eng_request_ps0,  eng_request_ps1;
+logic [255:0]        eng_write_data_ps0, eng_write_data_ps1;
+logic [REQ_ID_W-1:0] eng_request_id_ps0, eng_request_id_ps1;
+logic                eng_request_valid_ps0, eng_request_valid_ps1;
 
 always_comb begin
     for (int i = 0; i < N_CHANNELS; i++) begin
-        input_address[i] = '0;
-        input_data[i]    = '0;
-        input_request[i] = '0;
-        request_valid[i] = 1'b0;
-        request_id[i]    = '0;
+        req_address_ps0[i]    = '0;  req_address_ps1[i]    = '0;
+        req_request_ps0[i]    = '0;  req_request_ps1[i]    = '0;
+        req_write_data_ps0[i] = '0;  req_write_data_ps1[i] = '0;
+        req_id_ps0[i]         = '0;  req_id_ps1[i]         = '0;
+        req_valid_ps0[i]      = 1'b0; req_valid_ps1[i]     = 1'b0;
     end
     if (tb_owns_port) begin
-        input_address[0] = tb_address;
-        input_data[0]    = tb_data;
-        input_request[0] = tb_request;
-        request_valid[0] = tb_request_valid;
-        request_id[0]    = tb_request_id;
+        req_address_ps0[0]    = tb_address;      req_address_ps1[0]    = tb_address;
+        req_write_data_ps0[0] = tb_data;         req_write_data_ps1[0] = tb_data;
+        req_request_ps0[0]    = tb_request;      req_request_ps1[0]    = tb_request;
+        req_id_ps0[0]         = tb_request_id;   req_id_ps1[0]         = tb_request_id;
+        req_valid_ps0[0]      = tb_request_valid & ~tb_lane;
+        req_valid_ps1[0]      = tb_request_valid &  tb_lane;
     end else begin
-        input_address[0] = eng_address;
-        input_data[0]    = eng_write_data;
-        input_request[0] = eng_request;
-        request_valid[0] = eng_request_valid;
-        request_id[0]    = eng_request_id;
+        req_address_ps0[0]    = eng_address_ps0;       req_address_ps1[0]    = eng_address_ps1;
+        req_write_data_ps0[0] = eng_write_data_ps0;    req_write_data_ps1[0] = eng_write_data_ps1;
+        req_request_ps0[0]    = eng_request_ps0;       req_request_ps1[0]    = eng_request_ps1;
+        req_id_ps0[0]         = eng_request_id_ps0;    req_id_ps1[0]         = eng_request_id_ps1;
+        req_valid_ps0[0]      = eng_request_valid_ps0; req_valid_ps1[0]      = eng_request_valid_ps1;
     end
 end
 
@@ -193,12 +205,18 @@ nmp_head_engine u_engine (
     .o_o                  (o_data),
     .l_o                  (l_data),
     .m_o                  (m_data),
-    .address_o            (eng_address),
-    .request_o            (eng_request),
-    .write_data_o         (eng_write_data),
-    .request_id_o         (eng_request_id),
-    .request_valid_o      (eng_request_valid),
-    .request_picked_i     (request_picked[0] & ~tb_owns_port),
+    .address_ps0_o        (eng_address_ps0),
+    .request_ps0_o        (eng_request_ps0),
+    .write_data_ps0_o     (eng_write_data_ps0),
+    .request_id_ps0_o     (eng_request_id_ps0),
+    .request_valid_ps0_o  (eng_request_valid_ps0),
+    .request_ready_ps0_i  (req_ready_ps0[0] & ~tb_owns_port),
+    .address_ps1_o        (eng_address_ps1),
+    .request_ps1_o        (eng_request_ps1),
+    .write_data_ps1_o     (eng_write_data_ps1),
+    .request_id_ps1_o     (eng_request_id_ps1),
+    .request_valid_ps1_o  (eng_request_valid_ps1),
+    .request_ready_ps1_i  (req_ready_ps1[0] & ~tb_owns_port),
     .rd_data_valid_ps0_i  (rd_data_valid_ps0[0] & ~tb_owns_port),
     .rd_data_req_id_ps0_i (rd_data_req_id_ps0[0]),
     .rd_data_ps0_i        (rd_data_ps0[0]),
@@ -294,10 +312,9 @@ initial begin
 end
 
 // Testbench request driver on channel 0: phase 1 writes K then V (preload),
-// phase 2 reads every block back (readback). Clocked process with the same
-// protocol as the stimulus of HBM_controller_top_tb: the bus changes only on
-// the edge where request_valid && request_picked is seen, so it is stable in
-// the picked cycle.
+// phase 2 reads every block back (readback). One request at a time, on the
+// lane of its pseudo-channel; the bus moves on the edge where valid & ready
+// (same-cycle handshake, port v2).
 logic        preload_go    = 1'b0;
 logic        preload_done  = 1'b0;
 logic        readback_go   = 1'b0;
@@ -316,12 +333,12 @@ endfunction
 
 always @(posedge ch0_clk) begin
     if ((preload_go && !preload_done) || (readback_go && !readback_done)) begin
-        if (tb_request_valid && request_picked[0]) begin
+        if (tb_accepted) begin
             if (tb_request == P_WRT_REQ) n_wr_issued++;
             else                         n_rb_issued++;
             tb_request_id <= tb_request_id + 1'b1;
         end
-        if (~tb_request_valid || (tb_request_valid && request_picked[0])) begin
+        if (~tb_request_valid || tb_accepted) begin
             if (pre_idx < 2*S*P_NMP_BLK_PER_ROW) begin
                 tb_address       <= f_nmp_blk_to_addr(f_pre_blk(pre_idx));
                 tb_data          <= f_pre_data(pre_idx);
@@ -337,13 +354,20 @@ always @(posedge ch0_clk) begin
     end
 end
 
-// Scoreboard: log every accepted request on channel 0 (whoever owns the port)
+// Scoreboard: log every accepted request on channel 0, both lanes (whoever
+// owns the port). Two can be accepted on the same edge.
 always @(posedge ch0_clk) begin
-    if (request_valid[0] === 1'b1 && request_picked[0] === 1'b1) begin
-        if (input_request[0] == P_RD_REQ)
-            pending_addr[int'(request_id[0])] = input_address[0];
+    if (req_valid_ps0[0] === 1'b1 && req_ready_ps0[0] === 1'b1) begin
+        if (req_request_ps0[0] == P_RD_REQ)
+            pending_addr[int'(req_id_ps0[0])] = req_address_ps0[0];
         else
-            mem_model[int'(input_address[0])] = input_data[0];
+            mem_model[int'(req_address_ps0[0])] = req_write_data_ps0[0];
+    end
+    if (req_valid_ps1[0] === 1'b1 && req_ready_ps1[0] === 1'b1) begin
+        if (req_request_ps1[0] == P_RD_REQ)
+            pending_addr[int'(req_id_ps1[0])] = req_address_ps1[0];
+        else
+            mem_model[int'(req_address_ps1[0])] = req_write_data_ps1[0];
     end
 end
 
@@ -425,13 +449,22 @@ initial begin
     $display("[TB] preload done: %0d writes accepted at %0t", n_wr_issued, $time);
     repeat (SETTLE_CYCLES) @(posedge ch0_clk);
 
-    // 2b. read everything back and check it (memory content, independent of the engine)
-    pre_idx = 0;
-    readback_go = 1'b1;
-    wait (readback_done === 1'b1);
-    wait (n_ret_rb >= n_rb_issued);
-    $display("[TB] readback done: %0d reads, %0d returned, %0d mismatch, %0d swapped, %0d orphan at %0t",
-             n_rb_issued, n_ret_rb, n_ret_rb_mism, n_ret_rb_swap, n_ret_rb_orph, $time);
+    // 2b. read everything back and check it (memory content, independent of the engine).
+    //     +skip_readback drops this phase: it costs 2*S*8 extra channel cycles and
+    //     checks the memory, not the engine. Use it for the long performance runs
+    //     (S = 1024, 2048); keep it on at least once per configuration.
+    if ($test$plusargs("skip_readback")) begin
+        $display("[TB] readback SKIPPED (+skip_readback) at %0t", $time);
+    end else begin
+        pre_idx = 0;
+        readback_go = 1'b1;
+        wait (readback_done === 1'b1);
+        wait (n_ret_rb >= n_rb_issued);
+        $display("[TB] readback done: %0d reads, %0d returned, %0d mismatch, %0d swapped, %0d orphan at %0t",
+                 n_rb_issued, n_ret_rb, n_ret_rb_mism, n_ret_rb_swap, n_ret_rb_orph, $time);
+    end
+    // Same idle gap before the engine starts in both cases, so that the only
+    // difference between +skip_readback and not is the readback traffic itself.
     repeat (SETTLE_CYCLES) @(posedge ch0_clk);
 
     // 3. port to the engine, load q, start
@@ -503,6 +536,7 @@ endfunction
 task automatic tb_summary(input logic timed_out);
     real got, exp_, err, rel;
     real eff_k, eff_v;
+    real bytes_moved, bw_cyc, bw_peak;
     n_o_errors  = 0;
     n_ot_mism   = 0;
     max_rel_err = 0.0;
@@ -531,15 +565,25 @@ task automatic tb_summary(input logic timed_out);
         end
     end
 
-    eff_k = (cyc_pass_k > 0) ? real'(2*S*P_NMP_BLK_PER_ROW) / real'(cyc_pass_k) : 0.0;
-    eff_v = (cyc_pass_v > 0) ? real'(2*S*P_NMP_BLK_PER_ROW) / real'(cyc_pass_v) : 0.0;
+    // Port v2: two lanes, one request per lane per cycle -> a pass of 8*S
+    // blocks needs at least 4*S cycles (two blocks per cycle, one per PS).
+    eff_k = (cyc_pass_k > 0) ? real'(S*P_NMP_BLK_PER_ROW/2) / real'(cyc_pass_k) : 0.0;
+    eff_v = (cyc_pass_v > 0) ? real'(S*P_NMP_BLK_PER_ROW/2) / real'(cyc_pass_v) : 0.0;
 
     $display("");
     $display("[TB STAT] S=%0d  blocks per pass=%0d  preload writes=%0d", S, S*P_NMP_BLK_PER_ROW, n_wr_issued);
     $display("[TB STAT] cycles: pass K %0d, softmax %0d, pass V %0d, total %0d", cyc_pass_k, cyc_softmax, cyc_pass_v, cyc_total);
-    $display("[TB STAT] lower bound per pass at 1 request / 2 cycles: %0d cycles -> efficiency K %.3f, V %.3f", 2*S*P_NMP_BLK_PER_ROW, eff_k, eff_v);
-    $display("[TB STAT] beats consumed %0d, dropped %0d, credit stalls %0d, extra picked waits %0d, starved pass cycles %0d, arithmetic overflow %0b", n_beats, n_dropped, stall_credit_cnt, wait_picked_cnt, starve_cnt, arith_overflow);
-    $display("[TB STAT] cycles per token: pass K %.2f, pass V %.2f (16 = ideal)", real'(cyc_pass_k)/real'(S), real'(cyc_pass_v)/real'(S));
+    $display("[TB STAT] lower bound per pass at 2 requests / cycle (port v2): %0d cycles -> efficiency K %.3f, V %.3f", S*P_NMP_BLK_PER_ROW/2, eff_k, eff_v);
+    $display("[TB STAT] beats consumed %0d, dropped %0d, credit stalls %0d, cycles with a lane not ready %0d, starved pass cycles %0d, arithmetic overflow %0b", n_beats, n_dropped, stall_credit_cnt, wait_picked_cnt, starve_cnt, arith_overflow);
+    $display("[TB STAT] cycles per token: pass K %.2f, pass V %.2f (4 = ideal with port v2, 16 was the ideal of port v1)", real'(cyc_pass_k)/real'(S), real'(cyc_pass_v)/real'(S));
+    // Paper metric: bytes actually moved by the engine per channel cycle.
+    // Two passes (K and V), S tokens, P_NMP_BLK_PER_ROW blocks per token,
+    // P_DATA_WIDTH/8 bytes per block. Channel peak = 2 accepts/cycle.
+    bytes_moved = 2.0 * real'(S) * real'(P_NMP_BLK_PER_ROW) * real'(P_DATA_WIDTH/8);
+    bw_cyc      = (cyc_total > 0) ? bytes_moved / real'(cyc_total) : 0.0;
+    bw_peak     = 2.0 * real'(P_DATA_WIDTH/8);
+    $display("[TB STAT] PAPER: %.0f B moved, %.2f B/cycle of %.0f peak -> %.1f %% of channel peak; %.2f cycles/token overall",
+             bytes_moved, bw_cyc, bw_peak, 100.0*bw_cyc/bw_peak, real'(cyc_total)/real'(S));
     $display("[TB CHECK] readback: %0d reads, %0d returned, %0d mismatch, %0d swapped, %0d orphan", n_rb_issued, n_ret_rb, n_ret_rb_mism, n_ret_rb_swap, n_ret_rb_orph);
     $display("[TB CHECK] engine beats: %0d returned, %0d mismatch, %0d swapped, %0d orphan", n_ret_eng, n_ret_eng_mism, n_ret_eng_swap, n_ret_eng_orph);
     $display("[TB CHECK] scores: %0d produced, %0d differ from nmp_scores.hex", n_score, n_score_mism);
@@ -569,12 +613,18 @@ u_hbm_core (
      .APB_PCLK_1(APB_PCLK),
      .APB_PRESET_N_1(APB_PRESET_N),
 
-    .address(input_address),
-    .request(input_request),
-    .write_data(input_data),
-    .request_valid(request_valid),
-    .request_picked(request_picked),
-    .request_id(request_id),
+    .req_address_ps0(req_address_ps0),
+    .req_request_ps0(req_request_ps0),
+    .req_write_data_ps0(req_write_data_ps0),
+    .req_id_ps0(req_id_ps0),
+    .req_valid_ps0(req_valid_ps0),
+    .req_ready_ps0(req_ready_ps0),
+    .req_address_ps1(req_address_ps1),
+    .req_request_ps1(req_request_ps1),
+    .req_write_data_ps1(req_write_data_ps1),
+    .req_id_ps1(req_id_ps1),
+    .req_valid_ps1(req_valid_ps1),
+    .req_ready_ps1(req_ready_ps1),
     .reset_hbm_controller(reset_hbm_controller),
     .rd_data_valid_ps0(rd_data_valid_ps0),
     .rd_data_valid_ps1(rd_data_valid_ps1),

@@ -12,9 +12,14 @@
 /* token and sets the bit of its block. When all 8 bits are set the score is  */
 /* complete: it goes out through a small queue and the entry is freed.        */
 /*                                                                            */
-/* The entry is t mod P_NMP_TOK_TABLE_LEN. The address generator keeps at     */
-/* most P_NMP_INFLIGHT_MAX beats issued-and-not-consumed, i.e. the tokens in  */
-/* flight span at most 18 consecutive values, so 32 entries never collide.    */
+/* The entry is t mod P_NMP_TOK_TABLE_LEN. An entry lives from the first beat */
+/* of its token to the last, so the span of open tokens is the issue window   */
+/* (2048/d tokens) PLUS what the generator issues while the slowest beat of a */
+/* token is still on its way back (~2100/d tokens after a refresh, measured). */
+/* LEN = 8192/d covers twice that: see nmp_accelerator.svh. If two different  */
+/* tokens ever share an entry the table merges them, one retires with a wrong */
+/* score, the other never retires and the K pass deadlocks - the DEBUG checks */
+/* below catch it on the spot.                                                */
 /*                                                                            */
 /* Two input ports (one per PS). Both may hit the same entry in the same      */
 /* cycle: the entry then takes both partials. Two different tokens may also   */
@@ -190,15 +195,68 @@ always @ ( posedge clock_i or negedge reset_ni ) begin
 end
 
 `ifdef DEBUG
+/* Entry aliasing probe (2026-09-16).
+   The entry is t mod P_NMP_TOK_TABLE_LEN, and the header of this file argues
+   that the tokens in flight span at most 18 consecutive values so 32 entries
+   never collide. That argument is about ISSUE order. What actually matters is
+   COMPLETION order: a beat stuck behind a row activation can belong to a token
+   far behind the one the engine has already moved on to. Any address mapping
+   that spreads accesses across more rows widens that span.
+
+   dbg_tok remembers which token owns each occupied entry, so we can see the
+   aliasing directly instead of inferring it from wrong scores, and we can size
+   the table from a measured number.
+   DEBUG only: nothing here is synthesised. */
+logic [P_NMP_SEQ_WIDTH-1:0]  dbg_tok  [P_NMP_TOK_TABLE_LEN];
+logic [P_NMP_TOK_TABLE_LEN-1:0] dbg_occ;
+int unsigned                 dbg_alias_n;
+int unsigned                 dbg_span_max;
+
+function automatic void dbg_check(input logic v,
+                                  input logic [P_NMP_SEQ_WIDTH-1:0] tok,
+                                  input logic [P_NMP_TOK_TABLE_WIDTH-1:0] e,
+                                  input int unsigned ps);
+    int unsigned d;
+    if ( !v ) return;
+    if ( dbg_occ[e] && dbg_tok[e] != tok ) begin
+        d = ( tok > dbg_tok[e] ) ? ( tok - dbg_tok[e] ) : ( dbg_tok[e] - tok );
+        dbg_alias_n++;
+        if ( d > dbg_span_max ) dbg_span_max = d;
+        if ( dbg_alias_n <= 10 )
+            $display("[ NMP TABLE ]: ALIAS entry %0d: token %0d arrived while token %0d still open (distance %0d, PS%0d) at %0t",
+                     e, tok, dbg_tok[e], d, ps, $time);
+        if ( dbg_alias_n == 10 )
+            $display("[ NMP TABLE ]: further aliasing not printed; total and worst distance reported at the end");
+    end
+    dbg_tok[e] = tok;
+    dbg_occ[e] = 1'b1;
+endfunction
+
 always @ ( posedge clock_i ) begin
-    if ( reset_ni == 1'b1 && ~clear_i ) begin
+    if ( reset_ni != 1'b1 || clear_i ) begin
+        dbg_occ = '0;
+    end
+    else begin
         if ( in0_valid_i && mask0[in0_blk_i] ) begin
             $display("[ NMP TABLE ]: ERROR PS0 block %0d of token %0d received twice at %0t", in0_blk_i, in0_tok_i, $time);
         end
         if ( in1_valid_i && mask1[in1_blk_i] ) begin
             $display("[ NMP TABLE ]: ERROR PS1 block %0d of token %0d received twice at %0t", in1_blk_i, in1_tok_i, $time);
         end
+        if ( reset_ni == 1'b1 && same && ( in0_tok_i != in1_tok_i ) ) begin
+            $display("[ NMP TABLE ]: ERROR entry %0d: tokens %0d (PS0) and %0d (PS1) merged in the same cycle at %0t - table too small",
+                     e0, in0_tok_i, in1_tok_i, $time);
+        end
+        dbg_check( in0_valid_i, in0_tok_i, e0, 0 );
+        dbg_check( in1_valid_i & ~same, in1_tok_i, e1, 1 );
+        if ( done0 ) dbg_occ[e0] = 1'b0;
+        if ( done1 ) dbg_occ[e1] = 1'b0;
     end
+end
+
+final begin
+    $display("[ NMP TABLE ]: entry aliasing: %0d events, worst token distance %0d (table has %0d entries)",
+             dbg_alias_n, dbg_span_max, P_NMP_TOK_TABLE_LEN);
 end
 `endif
 
