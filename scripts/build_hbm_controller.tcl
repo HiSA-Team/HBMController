@@ -41,6 +41,7 @@ add_files -norecurse -fileset sources_1 -copy_to $project_dir/$project.srcs/sour
     $src_dir/rtl/nmp_accelerator/nmp_token_table.sv \
     $src_dir/rtl/nmp_accelerator/nmp_output_acc.sv \
     $src_dir/rtl/nmp_accelerator/nmp_exp2.sv \
+    $src_dir/rtl/nmp_accelerator/nmp_score_scaler.sv \
     $src_dir/rtl/nmp_accelerator/nmp_head_engine.sv \
     $src_dir/rtl/nmp_accelerator/nmp_fpga_top.sv \ "
 

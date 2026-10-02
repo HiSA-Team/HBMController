@@ -16,7 +16,7 @@
 /*                 by C = log2(e)/sqrt(d) into s' (Q15.16); the running              */
 /*                 maximum m' is kept while the scores go into the buffer            */
 /*   SOFTMAX_EXP : scan the buffer, s'_t <- p_t = 2^(s'_t - m') in Q1.31,            */
-/*                 l = sum_t p_t as a plain integer (nmp_exp2, 3 cycles)             */
+/*                 l = sum_t p_t as a plain integer (nmp_exp2, 6 cycles)             */
 /*   PASS_V      : stream V_h (from base_v_blk), o += p_t * v_t, any order           */
 /*   OUTPUT      : o~[i] = sum_t p_t * v_t[i] streamed out as it is, plus            */
 /*                 the two scalars l and m. NOT normalised: see the ports.           */
@@ -109,9 +109,6 @@ localparam [2:0] S_PASS_V      = 3'd3;
 localparam [2:0] S_OUTPUT      = 3'd4;
 localparam [2:0] S_DONE        = 3'd5;
 
-/* Was a real 1/sqrt(d) = 0.08838834764831845 in v1 step 1: now the model
-   scale and the change of base are folded into one exact fixed point constant */
-localparam logic signed [32:0] LP_SCALE = { 1'b0, P_NMP_SCALE_Q32 };     /* log2(e)/sqrt(d), Q0.32 plus the sign bit; follows P_NMP_D_HEAD */
 localparam [3:0] LP_DRAIN      = 4'd9;                                   /* register stage + 5 lane stages + accumulators (2026-09-18: +1, reduction tree in two stages) */
 
 /* SEGMENTS (2026-09-17). The engine places a returning beat by the distance
@@ -141,13 +138,6 @@ initial begin
     if ( ( 2 * P_NMP_MAX_SEQ_LEN * P_NMP_BLK_PER_ROW ) > ( 1 << P_NMP_BLK_ADDR_WIDTH ) ) begin
         $fatal(1, "nmp_head_engine: K and V for S_max = %0d do not fit in the channel (%0d blocks)",
                P_NMP_MAX_SEQ_LEN, 1 << P_NMP_BLK_ADDR_WIDTH);
-    end
-    /* A head dimension with no row in the P_NMP_SCALE_Q32 table leaves the
-       constant at zero, which scales every score to zero and produces a
-       uniform softmax instead of an error. Catch it at elaboration.        */
-    if ( P_NMP_SCALE_Q32 == 32'h0000_0000 ) begin
-        $fatal(1, "nmp_head_engine: no P_NMP_SCALE_Q32 row for d = %0d - add it in nmp_accelerator.svh",
-               P_NMP_D_HEAD);
     end
 end
 // synthesis translate_on
@@ -494,156 +484,45 @@ nmp_output_acc u_output_acc (
 
 
 /******************************************************************************/
-/* SCORE SCALING (K pass): accumulator -> s', fixed point                     */
-/*                                                                            */
-/* The token table hands out the exact integer dot product of one token,      */
-/* acc = q . k_t, on the accumulator grid (Q31.32: value = acc / 2^32).       */
-/* The softmax needs                                                          */
-/*                                                                            */
-/*     p_t = e^(s_t - m)          with  s_t = (q . k_t) / sqrt(d)             */
-/*                                                                            */
-/* which we compute in base 2, because 2^x costs a shift plus a small table   */
-/* while e^x does not exist in hardware:                                      */
-/*                                                                            */
-/*     p_t = 2^(s'_t - m')        with  s'_t = acc_t * C,  C = log2(e)/sqrt(d)*/
-/*                                                                            */
-/* One constant absorbs both the model scale (1/sqrt(d)) and the change of    */
-/* base (log2 e), because they multiply the same number. Applying it here,    */
-/* at the output of the token table, costs ONE multiplier for the whole       */
-/* engine: at most one score leaves the table per cycle.                      */
-/*                                                                            */
-/* Formats (Qm.n = m integer bits, n fractional bits, value = X / 2^n):       */
-/*     tt_score_acc  Q31.32  signed, 64 bit   (the accumulator grid)          */
-/*     LP_SCALE      Q0.32   unsigned value, carried in a 33-bit signed word  */
-/*     product       Q32.64  signed, 97 bit   (fractional bits add up)        */
-/*     score_scaled  Q15.16  signed, 32 bit   (+-32768, step 2^-16)           */
-/*                                                                            */
-/* Hence the right shift of 32 + 32 - 16 = 48 bits. The 97-bit intermediate   */
-/* is mandatory: the product of a 36-bit accumulator by a 30-bit constant     */
-/* already needs 65 bits, and SystemVerilog would size the multiply from the  */
-/* assignment context, silently wrapping it.                                  */
-/*                                                                            */
-/* Every operand is signed so that >>> propagates the sign on its own. The    */
-/* shift truncates toward -infinity (floor), which is what the Python         */
-/* reference does too, so the two stay bit exact.                             */
-/*                                                                            */
-/* s' saturates for |q . k_t| > ~2.6e5, far above anything an LLM produces    */
-/* but reachable with synthetic stress vectors: the sticky flag reports it.   */
+/* SCORE SCALING (K pass): s'_t = (q . k_t) * log2(e) / sqrt(d), Q15.16       */
+/* nmp_score_scaler, eight cycles, one score per cycle                        */
 /******************************************************************************/
+localparam int                     LP_SCORE_FRAC  = 16;                     /* fractional bits of s'             */
+localparam int                     LP_SCORE_W     = 32;                     /* total width of s'                 */
 
-/* C = log2(e) / sqrt(128) in Q0.32, sign extended to 33 bits (MSB = 0)       */
-localparam int                 LP_SCALE_FRAC  = 32;                                              /* fractional bits of C          */
-localparam int                 LP_SCORE_FRAC  = 16;                                              /* fractional bits of s'         */
-localparam int                 LP_SCORE_W     = 32;                                              /* total width of s'             */
-localparam int                 LP_PROD_W      = P_NMP_ACC_W + 33;                                /* 97: no wrap possible          */
-localparam int                 LP_SCORE_SHIFT = P_NMP_ACC_FRAC + LP_SCALE_FRAC - LP_SCORE_FRAC;  /* 32 + 32 - 16 = 48            */
-
-/* 2026-09-13: this was one always_comb - multiply, align, saturation check and
-   clamp - feeding a single register. All of it in one cycle means a 64x33
-   multiply in one cycle, and a DSP48 only does 27x18: Vivado chains three of
-   them with nothing in between, so the three delays add up. 3.386 ns of pure
-   logic, 79 % of the worst path, the critical path of the whole engine once
-   the output accumulator was fixed.
-   Now it is three stages. A DSP can only use its own internal registers if the
-   RTL has a register in the matching place, and stage 1 exists exactly to give
-   the multiplier one.
-   This costs latency, not throughput: the stages are a conveyor, one score
-   still leaves per cycle, and in practice a score is produced once every 8
-   beats so the pipe is mostly empty. r_scores_written counts on
-   dp_score_valid, which is still the LAST stage, so the exit condition of
-   S_PASS_K is unchanged - when all S scores have been counted they have all
-   left the pipe already.                                                     */
-
-/* stage 1: the exact product and nothing else */
-logic signed [LP_PROD_W-1:0]   s1_prod;                                                          /* Q32.64, exact                 */
-logic                          s1_valid;
-logic [P_NMP_SEQ_WIDTH-1:0]    s1_tok;
-
-/* stage 2: aligned to 16 fractional bits, and the saturation verdict. Only the
-   33 bits the clamp actually reads are kept, not the whole 97-bit word.      */
-logic signed [LP_SCORE_W-1:0]  s2_low;                                                           /* Q15.16 if it fits             */
-logic                          s2_neg;                                                           /* sign of the aligned value     */
-logic                          s2_sat;                                                           /* s' did not fit in 32 bits     */
-logic                          s2_valid;
-logic [P_NMP_SEQ_WIDTH-1:0]    s2_tok;
-
-logic signed [LP_PROD_W-1:0]   score_shifted;                                                    /* Q_.16, value in the low bits  */
-logic                          score_sat;
-logic signed [LP_SCORE_W-1:0]  score_scaled;                                                     /* Q15.16, goes to the buffer    */
-
-always @ ( posedge clock_i or negedge reset_ni ) begin
-    if ( reset_ni == 1'b0 ) begin
-        s1_prod  <= { LP_PROD_W { 1'b0 } };
-        s1_valid <= 1'b0;
-        s1_tok   <= { P_NMP_SEQ_WIDTH { 1'b0 } };
-    end
-    else begin
-        /* Exact product: 64-bit signed accumulator by the 33-bit signed constant */
-        s1_prod  <= tt_score_acc * LP_SCALE;
-        s1_valid <= tt_score_valid;
-        s1_tok   <= tt_score_tok;
-    end
-end
-
-/* Back to 16 fractional bits. Arithmetic shift: the sign extends itself.
-   The value fits in a 32-bit signed word only when every bit above the sign
-   position is a copy of it: all ones, or all zeros.                          */
-assign score_shifted = s1_prod >>> LP_SCORE_SHIFT;
-assign score_sat     = ~( ( &score_shifted[LP_PROD_W-1:LP_SCORE_W-1] ) | ( ~|score_shifted[LP_PROD_W-1:LP_SCORE_W-1] ) );
-
-always @ ( posedge clock_i or negedge reset_ni ) begin
-    if ( reset_ni == 1'b0 ) begin
-        s2_low   <= { LP_SCORE_W { 1'b0 } };
-        s2_neg   <= 1'b0;
-        s2_sat   <= 1'b0;
-        s2_valid <= 1'b0;
-        s2_tok   <= { P_NMP_SEQ_WIDTH { 1'b0 } };
-    end
-    else begin
-        s2_low   <= score_shifted[LP_SCORE_W-1:0];
-        s2_neg   <= score_shifted[LP_PROD_W-1];
-        s2_sat   <= score_sat;
-        s2_valid <= s1_valid;
-        s2_tok   <= s1_tok;
-    end
-end
-
-/* Clamp instead of wrapping: a wrapped score would silently reorder the
-   softmax, a clamped one only flattens the tail and raises the flag          */
-assign score_scaled = s2_sat ? ( s2_neg ? 32'sh8000_0000 : 32'sh7FFF_FFFF )
-                             : s2_low;
-
-/**************************************************************************/
-/* SCORE: stage 3, into the buffer, running maximum m'                    */
-/**************************************************************************/
 logic                              dp_score_valid;
 logic signed [P_NMP_SEQ_WIDTH-1:0] dp_score_tok;
 logic signed [LP_SCORE_W-1:0]      dp_score;                    /* s'_t, Q15.16                      */
+
+nmp_score_scaler #(
+    .P_SCORE_W    (LP_SCORE_W),
+    .P_SCORE_FRAC (LP_SCORE_FRAC)
+) u_score_scaler (
+    .clock_i  (clock_i),
+    .reset_ni (reset_ni),
+    .valid_i  (tt_score_valid),
+    .tok_i    (tt_score_tok),
+    .acc_i    (tt_score_acc),
+    .valid_o  (dp_score_valid),
+    .tok_o    (dp_score_tok),
+    .score_o  (dp_score)
+);
+
+/**************************************************************************/
+/* SCORE: into the buffer, running maximum m'                             */
+/**************************************************************************/
 logic signed [LP_SCORE_W-1:0]      r_max;                       /* m', Q15.16                        */
 logic                              r_max_init;
 logic [P_NMP_SEQ_WIDTH-1:0]        r_scores_written;
-
-always @ ( posedge clock_i or negedge reset_ni ) begin
-    if ( reset_ni == 1'b0 ) begin
-        dp_score_valid <= 1'b0;
-        dp_score_tok   <= { P_NMP_SEQ_WIDTH { 1'b0 } };
-        dp_score       <= { LP_SCORE_W { 1'b0 } };
-    end
-    else begin
-        dp_score_valid <= s2_valid;
-        dp_score_tok   <= s2_tok;
-        dp_score       <= score_scaled;
-    end
-end
 
 /******************************************************************************/
 /* SOFTMAX SCAN                                                               */
 /*                                                                            */
 /* One address per cycle: the read is issued at cycle c, the word is on       */
 /* sb_data_out_0 at c+1 (flagged by r_scan_valid_d, with its index in         */
-/* r_scan_idx_d), and nmp_exp2 gives p_t back at c+4 together with the index  */
-/* it came in with. The write back therefore lags the read by four cycles and */
-/* never touches an address the scan has still to read: no delay line is      */
+/* r_scan_idx_d), and nmp_exp2 gives p_t back at c+7 together with the index  */
+/* it came in with. The write back therefore lags the read by seven cycles    */
+/* and never touches an address the scan has still to read: no delay line is  */
 /* needed here, the tag is the delay line.                                    */
 /*                                                                            */
 /* l is a plain integer sum of the p_t in Q1.31. S <= 2048 values below 2^32  */
@@ -658,7 +537,7 @@ logic                              r_scan_active;
 logic [LP_L_W-1:0]                 r_l;                         /* softmax denominator, Q13.31       */
 logic [P_NMP_SEQ_WIDTH-1:0]        r_p_written;                 /* p_t written back so far           */
 
-/* nmp_exp2: p_t = 2^(s'_t - m'), three cycles, one result per cycle */
+/* nmp_exp2: p_t = 2^(s'_t - m'), six cycles, one result per cycle */
 logic                              ex_valid;
 logic [P_NMP_SEQ_WIDTH-1:0]        ex_tag;
 logic [P_NMP_P_FIXED_W-1:0]        ex_p;
@@ -691,7 +570,7 @@ always_comb begin
     sb_read_addr_1 = tok1[P_NMP_SCORE_ADDR_WIDTH-1:0];          /* V pass: p_t of the PS1 beat */
 
     if ( r_state == S_SOFTMAX_EXP ) begin
-        sb_wr_en      = ex_valid;                               /* four cycles behind the read       */
+        sb_wr_en      = ex_valid;                               /* seven cycles behind the read      */
         sb_write_addr = ex_tag[P_NMP_SCORE_ADDR_WIDTH-1:0];
         sb_data_in    = ex_p;
     end
@@ -906,7 +785,7 @@ always @ ( posedge clock_i or negedge reset_ni ) begin
                     r_l         <= r_l + { { (LP_L_W-P_NMP_P_FIXED_W) { 1'b0 } }, ex_p };
                     r_p_written <= r_p_written + 1'b1;
                 end
-                /* leave only when every p_t is back in the buffer: the three
+                /* leave only when every p_t is back in the buffer: the six
                    stages of nmp_exp2 are still full when the last read goes out */
                 if ( r_p_written == r_seq_len ) begin
                     ag_base_blk    <= r_base_v_blk;
@@ -1048,12 +927,6 @@ always @ ( posedge clock_i ) begin
         end
         if ( drop1 ) begin
             $display("[ NMP ENGINE ]: DROPPED PS1 id %0d (offset %0d, window %0d, base %0d) at %0t", rd_data_req_id_ps1_i, off1, r_seg_n, r_base_req_id, $time);
-        end
-        /* the verdict now lives in stage 2, so pair it with stage 2's token:
-           tt_score_acc is two stages upstream and no longer the right one     */
-        if ( s2_valid && s2_sat ) begin
-            $display("[ NMP ENGINE ]: WARNING score of token %0d saturated (aligned 0x%08x, neg %0d) at %0t",
-                     s2_tok, s2_low, s2_neg, $time);
         end
         if ( r_state == S_PASS_K && r_scores_written == r_seq_len && ~dp_score_valid ) begin
             $display("[ NMP ENGINE ]: pass K done after %0d cycles, max=%f (0x%08x, Q15.16) at %0t",

@@ -29,12 +29,24 @@
 /* complement that is exactly what taking the upper bits does, for free. */
 /*                                                                       */
 /* f is then split once more: the top P_NMP_EXP2_IDX_W bits index the    */
-/* table, the remaining ones interpolate linearly toward the next entry. */
+/* table, the remaining ones interpolate linearly toward the next entry: */
 /*                                                                       */
-/* Three pipeline stages, one result per cycle:                          */
-/*   0 : subtract, floor, split into shift amount / index / remainder    */
-/*   1 : read the two tables, multiply the delta by the remainder        */
-/*   2 : add the interpolation, then shift right by the integer part     */
+/*   y = VAL[idx] + ( DLT[idx] * rem ) >> REM_W                          */
+/*     = ( VAL[idx] * 2^REM_W + DLT[idx] * rem ) >> REM_W                */
+/*                                                                       */
+/* The second form is the same number (VAL * 2^REM_W has no bits below   */
+/* REM_W) and is a multiply-add, the operation a DSP block implements.   */
+/*                                                                       */
+/* Six pipeline stages, one result per cycle:                            */
+/*   0 : register s (as it comes out of the score buffer) and m          */
+/*   1 : x = s - m, clamped to 0                                         */
+/*   2 : shift amount -floor(x) and flush flag; table read               */
+/*   3 : DLT * rem                           (DSP multiplier, MREG)      */
+/*   4 : VAL * 2^REM_W + DLT * rem           (DSP post-adder, PREG)      */
+/*   5 : shift right by -floor(x)                                        */
+/* The operands of stages 3 and 4 (r2_dlt, r2_rem, r3_val, r3_prod,      */
+/* r4_sum) have no reset: the registers inside a DSP block only have a   */
+/* synchronous reset, and these ones are meant to be placed there.       */
 /*                                                                       */
 /* The tag input travels with the data and comes back out with it, so    */
 /* the caller can use it as the write address of the score buffer        */
@@ -63,7 +75,7 @@ module nmp_exp2 #(
     input  logic signed [P_SCORE_W-1:0]      m_i,               /* m', the maximum of the pass            */
     input  logic [P_TAG_W-1:0]               tag_i,             /* travels with the data                  */
 
-    /* Same, three cycles later */
+    /* Same, six cycles later */
     output logic                             valid_o,
     output logic [P_TAG_W-1:0]               tag_o,
     output logic [P_OUT_W-1:0]               p_o                /* 2^(s-m) in Q1.P_OUT_FRAC, unsigned     */
@@ -79,6 +91,10 @@ localparam int LP_REM_W  = P_SCORE_FRAC - P_NMP_EXP2_IDX_W;
 localparam int LP_ZERO_N = P_OUT_FRAC + 1;
 /* enough to hold LP_ZERO_N */
 localparam int LP_NSH_W  = $clog2(LP_ZERO_N + 1);
+/* DLT * rem */
+localparam int LP_PROD_W = P_NMP_EXP2_DLT_W + LP_REM_W;
+/* VAL * 2^REM_W + DLT * rem: y = sum >> REM_W fits in P_OUT_W bits */
+localparam int LP_SUM_W  = P_NMP_EXP2_VAL_W + LP_REM_W;
 
 /* The table is built for Q1.P_NMP_EXP2_FRAC, so the caller must ask for it */
 // synthesis translate_off
@@ -95,105 +111,182 @@ end
 // synthesis translate_on
 
 /**************************************/
-/* STAGE 0: subtract, floor, split    */
+/* STAGE 0: input register            */
 /**************************************/
-logic signed [LP_X_W-1:0]            x;
-logic signed [LP_X_W-1:0]            x_clamped;
-logic signed [LP_INT_W-1:0]          x_int;                     /* floor(x), always <= 0                  */
-logic [LP_INT_W-1:0]                 x_mag;                     /* -floor(x), the shift amount            */
-logic [P_SCORE_FRAC-1:0]             x_frac;                    /* f, always >= 0                         */
-logic                                s0_zero;                   /* the shift flushes everything out       */
-logic [LP_NSH_W-1:0]                 s0_nsh;
-
 logic                                r0_valid;
 logic [P_TAG_W-1:0]                  r0_tag;
-logic [P_NMP_EXP2_IDX_W-1:0]         r0_idx;
-logic [LP_REM_W-1:0]                 r0_rem;
-logic [LP_NSH_W-1:0]                 r0_nsh;
-logic                                r0_zero;
-
-always_comb begin
-    x         = LP_X_W'(s_i) - LP_X_W'(m_i);
-    /* m is the maximum, so x <= 0; clamping keeps the table in range if it is not.
-       The test is on the sign bit on purpose: comparing against a constant would
-       make the whole expression unsigned and every negative x would look huge.   */
-    x_clamped = x[LP_X_W-1] ? x : { LP_X_W { 1'b0 } };
-
-    x_int     = x_clamped[LP_X_W-1:P_SCORE_FRAC];               /* floor: the upper bits, signed          */
-    x_frac    = x_clamped[P_SCORE_FRAC-1:0];                    /* f: the lower bits, unsigned            */
-
-    /* x_int <= 0, so its negation always fits unsigned in the same width  */
-    x_mag     = LP_INT_W'( -x_int );
-
-    /* x_mag is the number of positions to shift right; past LP_ZERO_N it is all gone */
-    s0_zero   = ( x_mag >= LP_INT_W'(LP_ZERO_N) );
-    s0_nsh    = s0_zero ? LP_NSH_W'(LP_ZERO_N) : x_mag[LP_NSH_W-1:0];
-end
+logic signed [P_SCORE_W-1:0]         r0_s;
+logic signed [P_SCORE_W-1:0]         r0_m;
 
 always @ ( posedge clock_i or negedge reset_ni ) begin
     if ( reset_ni == 1'b0 ) begin
         r0_valid <= 1'b0;
         r0_tag   <= { P_TAG_W { 1'b0 } };
-        r0_idx   <= { P_NMP_EXP2_IDX_W { 1'b0 } };
-        r0_rem   <= { LP_REM_W { 1'b0 } };
-        r0_nsh   <= { LP_NSH_W { 1'b0 } };
-        r0_zero  <= 1'b0;
+        r0_s     <= { P_SCORE_W { 1'b0 } };
+        r0_m     <= { P_SCORE_W { 1'b0 } };
     end
     else begin
         r0_valid <= valid_i;
         r0_tag   <= tag_i;
-        r0_idx   <= x_frac[P_SCORE_FRAC-1 -: P_NMP_EXP2_IDX_W];
-        r0_rem   <= x_frac[LP_REM_W-1:0];
-        r0_nsh   <= s0_nsh;
-        r0_zero  <= s0_zero;
+        r0_s     <= s_i;
+        r0_m     <= m_i;
     end
 end
 
 /**************************************/
-/* STAGE 1: tables and interpolation  */
+/* STAGE 1: subtract and clamp        */
 /**************************************/
-logic [P_NMP_EXP2_VAL_W-1:0]         lut_val;
-logic [P_NMP_EXP2_DLT_W-1:0]         lut_dlt;
+logic signed [LP_X_W-1:0]            x;
+logic signed [LP_X_W-1:0]            x_clamped;
 
-logic                                 r1_valid;
-logic [P_TAG_W-1:0]                   r1_tag;
-logic [P_NMP_EXP2_VAL_W-1:0]          r1_val;
-logic [P_NMP_EXP2_DLT_W+LP_REM_W-1:0] r1_prod;                  /* delta * remainder, not yet scaled      */
-logic [LP_NSH_W-1:0]                  r1_nsh;
-logic                                 r1_zero;
+logic                                r1_valid;
+logic [P_TAG_W-1:0]                  r1_tag;
+logic signed [LP_X_W-1:0]            r1_x;                      /* s - m, clamped to <= 0                 */
 
-assign lut_val = P_NMP_EXP2_VAL[r0_idx * P_NMP_EXP2_VAL_W +: P_NMP_EXP2_VAL_W];
-assign lut_dlt = P_NMP_EXP2_DLT[r0_idx * P_NMP_EXP2_DLT_W +: P_NMP_EXP2_DLT_W];
+always_comb begin
+    x         = LP_X_W'(r0_s) - LP_X_W'(r0_m);
+    /* m is the maximum, so x <= 0; clamping keeps the table in range if it is not.
+       The test is on the sign bit on purpose: comparing against a constant would
+       make the whole expression unsigned and every negative x would look huge.   */
+    x_clamped = x[LP_X_W-1] ? x : { LP_X_W { 1'b0 } };
+end
 
 always @ ( posedge clock_i or negedge reset_ni ) begin
     if ( reset_ni == 1'b0 ) begin
         r1_valid <= 1'b0;
         r1_tag   <= { P_TAG_W { 1'b0 } };
-        r1_val   <= { P_NMP_EXP2_VAL_W { 1'b0 } };
-        r1_prod  <= { (P_NMP_EXP2_DLT_W+LP_REM_W) { 1'b0 } };
-        r1_nsh   <= { LP_NSH_W { 1'b0 } };
-        r1_zero  <= 1'b0;
+        r1_x     <= { LP_X_W { 1'b0 } };
     end
     else begin
         r1_valid <= r0_valid;
         r1_tag   <= r0_tag;
-        r1_val   <= lut_val;
-        r1_prod  <= lut_dlt * r0_rem;                           /* unsigned, both operands are magnitudes */
-        r1_nsh   <= r0_nsh;
-        r1_zero  <= r0_zero;
+        r1_x     <= x_clamped;
     end
 end
 
+/**********************************************/
+/* STAGE 2: shift amount, flush flag, tables  */
+/**********************************************/
+logic signed [LP_INT_W-1:0]          x_int;                     /* floor(x), always <= 0                  */
+logic [LP_INT_W-1:0]                 x_mag;                     /* -floor(x), the shift amount            */
+logic [P_SCORE_FRAC-1:0]             x_frac;                    /* f, always >= 0                         */
+logic [P_NMP_EXP2_IDX_W-1:0]         x_idx;
+logic                                s2_zero;                   /* the shift flushes everything out       */
+logic [LP_NSH_W-1:0]                 s2_nsh;
+logic [P_NMP_EXP2_VAL_W-1:0]         lut_val;
+logic [P_NMP_EXP2_DLT_W-1:0]         lut_dlt;
+
+logic                                r2_valid;
+logic [P_TAG_W-1:0]                  r2_tag;
+logic [LP_NSH_W-1:0]                 r2_nsh;
+logic                                r2_zero;
+logic [P_NMP_EXP2_VAL_W-1:0]         r2_val;
+logic [P_NMP_EXP2_DLT_W-1:0]         r2_dlt;                    /* DSP input register                     */
+logic [LP_REM_W-1:0]                 r2_rem;                    /* DSP input register                     */
+
+always_comb begin
+    x_int     = r1_x[LP_X_W-1:P_SCORE_FRAC];                    /* floor: the upper bits, signed          */
+    x_frac    = r1_x[P_SCORE_FRAC-1:0];                         /* f: the lower bits, unsigned            */
+    x_idx     = x_frac[P_SCORE_FRAC-1 -: P_NMP_EXP2_IDX_W];
+
+    /* x_int <= 0, so its negation always fits unsigned in the same width  */
+    x_mag     = LP_INT_W'( -x_int );
+
+    /* x_mag is the number of positions to shift right; past LP_ZERO_N it is all gone */
+    s2_zero   = ( x_mag >= LP_INT_W'(LP_ZERO_N) );
+    s2_nsh    = s2_zero ? LP_NSH_W'(LP_ZERO_N) : x_mag[LP_NSH_W-1:0];
+end
+
+assign lut_val = P_NMP_EXP2_VAL[x_idx * P_NMP_EXP2_VAL_W +: P_NMP_EXP2_VAL_W];
+assign lut_dlt = P_NMP_EXP2_DLT[x_idx * P_NMP_EXP2_DLT_W +: P_NMP_EXP2_DLT_W];
+
+always @ ( posedge clock_i or negedge reset_ni ) begin
+    if ( reset_ni == 1'b0 ) begin
+        r2_valid <= 1'b0;
+        r2_tag   <= { P_TAG_W { 1'b0 } };
+        r2_nsh   <= { LP_NSH_W { 1'b0 } };
+        r2_zero  <= 1'b0;
+    end
+    else begin
+        r2_valid <= r1_valid;
+        r2_tag   <= r1_tag;
+        r2_nsh   <= s2_nsh;
+        r2_zero  <= s2_zero;
+    end
+end
+
+always @ ( posedge clock_i ) begin
+    r2_val <= lut_val;
+    r2_dlt <= lut_dlt;
+    r2_rem <= x_frac[LP_REM_W-1:0];
+end
+
+/**************************************/
+/* STAGE 3: DLT * rem                 */
+/**************************************/
+logic                                r3_valid;
+logic [P_TAG_W-1:0]                  r3_tag;
+logic [LP_NSH_W-1:0]                 r3_nsh;
+logic                                r3_zero;
+logic [P_NMP_EXP2_VAL_W-1:0]         r3_val;                    /* DSP C register                         */
+logic [LP_PROD_W-1:0]                r3_prod;                   /* DSP M register                         */
+
+always @ ( posedge clock_i or negedge reset_ni ) begin
+    if ( reset_ni == 1'b0 ) begin
+        r3_valid <= 1'b0;
+        r3_tag   <= { P_TAG_W { 1'b0 } };
+        r3_nsh   <= { LP_NSH_W { 1'b0 } };
+        r3_zero  <= 1'b0;
+    end
+    else begin
+        r3_valid <= r2_valid;
+        r3_tag   <= r2_tag;
+        r3_nsh   <= r2_nsh;
+        r3_zero  <= r2_zero;
+    end
+end
+
+always @ ( posedge clock_i ) begin
+    r3_val  <= r2_val;
+    r3_prod <= r2_dlt * r2_rem;                                 /* unsigned, both operands are magnitudes */
+end
+
+/**********************************************/
+/* STAGE 4: VAL * 2^REM_W + DLT * rem         */
+/**********************************************/
+logic                                r4_valid;
+logic [P_TAG_W-1:0]                  r4_tag;
+logic [LP_NSH_W-1:0]                 r4_nsh;
+logic                                r4_zero;
+logic [LP_SUM_W-1:0]                 r4_sum;                    /* DSP P register                         */
+
+always @ ( posedge clock_i or negedge reset_ni ) begin
+    if ( reset_ni == 1'b0 ) begin
+        r4_valid <= 1'b0;
+        r4_tag   <= { P_TAG_W { 1'b0 } };
+        r4_nsh   <= { LP_NSH_W { 1'b0 } };
+        r4_zero  <= 1'b0;
+    end
+    else begin
+        r4_valid <= r3_valid;
+        r4_tag   <= r3_tag;
+        r4_nsh   <= r3_nsh;
+        r4_zero  <= r3_zero;
+    end
+end
+
+always @ ( posedge clock_i ) begin
+    r4_sum <= LP_SUM_W'( { r3_val, { LP_REM_W { 1'b0 } } } ) + LP_SUM_W'( r3_prod );
+end
+
 /***************************************/
-/* STAGE 2: add, then shift by floor(x)*/
+/* STAGE 5: shift right by -floor(x)   */
 /***************************************/
 /* y is 2^f in Q1.P_OUT_FRAC. It stays below 2.0 because the remainder never
    reaches a full step, so P_OUT_W bits are enough to hold it.               */
 logic [P_OUT_W-1:0]                  y;
 
-always_comb begin
-    y = r1_val + P_OUT_W'( r1_prod >> LP_REM_W );
-end
+assign y = r4_sum[LP_REM_W +: P_OUT_W];
 
 always @ ( posedge clock_i or negedge reset_ni ) begin
     if ( reset_ni == 1'b0 ) begin
@@ -202,9 +295,9 @@ always @ ( posedge clock_i or negedge reset_ni ) begin
         p_o     <= { P_OUT_W { 1'b0 } };
     end
     else begin
-        valid_o <= r1_valid;
-        tag_o   <= r1_tag;
-        p_o     <= r1_zero ? { P_OUT_W { 1'b0 } } : ( y >> r1_nsh );
+        valid_o <= r4_valid;
+        tag_o   <= r4_tag;
+        p_o     <= r4_zero ? { P_OUT_W { 1'b0 } } : ( y >> r4_nsh );
     end
 end
 

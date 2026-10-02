@@ -45,6 +45,7 @@ set sources [list \
     "$src/nmp_accelerator/nmp_token_table.sv" \
     "$src/nmp_accelerator/nmp_output_acc.sv" \
     "$src/nmp_accelerator/nmp_exp2.sv" \
+    "$src/nmp_accelerator/nmp_score_scaler.sv" \
     "$src/nmp_accelerator/nmp_head_engine.sv" \
     "$src/controller/dual_port_ram.sv" \
 ]

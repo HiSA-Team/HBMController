@@ -32,3 +32,7 @@ doc/nmp
 src/rtl/nmp_accelerator/README.md
 anon_release/
 utils/__pycache__
+
+cong/
+clockInfo.txt
+iter_*.txt
