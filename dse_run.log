@@ -1,0 +1,102 @@
+==============================================================
+ DSE calibration: formats [fp16 mxint8]  S [256 1024 2048 8192]  d=128  seed=1  dist=normal
+ readback=0  debug=0  (CAS arbiter mode B, P_NMP_MAX_SEQ_LEN=32768)
+==============================================================
+
+>>> syncing src/ into the project copies (controller sources)
+copied every file of src/ over the project copies.
+
+CAS arbiter mode now in the project: 1 = work-conserving, no empty rounds (v2.0-B)
+
+################  fp16: compile + elaborate  ################
+    start 14:52:11
+    end   14:52:16
+
+################  fp16  S=256  ################
+S=256 seed=1  max score s'=3.4395  l=37.3720  saturated scores=0
+dtype=fp16 G=1  error of o vs float64 attention: relative L2 max over heads 3.288e-06, max abs 8.918e-07
+    start 14:52:16
+    end   14:53:37
+# [TB STAT] cycles: pass K 1689, softmax 264, pass V 1555, total 3641
+# [TB CHECK] engine beats: 4096 returned, 0 mismatch, 0 swapped, 0 orphan
+# [TB CHECK] scores: 256 produced, 0 differ from nmp_scores.hex
+# [TB SUMMARY] RESULT: PASS
+
+################  fp16  S=1024  ################
+S=1024 seed=1  max score s'=4.0836  l=96.2513  saturated scores=0
+dtype=fp16 G=1  error of o vs float64 attention: relative L2 max over heads 3.243e-06, max abs 3.901e-07
+    start 14:53:37
+    end   14:57:00
+# [TB STAT] cycles: pass K 6188, softmax 1032, pass V 6243, total 13596
+# [TB CHECK] engine beats: 16384 returned, 0 mismatch, 0 swapped, 0 orphan
+# [TB CHECK] scores: 1024 produced, 0 differ from nmp_scores.hex
+# [TB SUMMARY] RESULT: PASS
+
+################  fp16  S=2048  ################
+S=2048 seed=1  max score s'=4.8382  l=111.6132  saturated scores=0
+dtype=fp16 G=1  error of o vs float64 attention: relative L2 max over heads 2.876e-06, max abs 2.828e-07
+    start 14:57:01
+    end   15:04:36
+# [TB STAT] cycles: pass K 12349, softmax 2056, pass V 12324, total 26862
+# [TB CHECK] engine beats: 32768 returned, 0 mismatch, 0 swapped, 0 orphan
+# [TB CHECK] scores: 2048 produced, 0 differ from nmp_scores.hex
+# [TB SUMMARY] RESULT: PASS
+
+################  fp16  S=8192  ################
+S=8192 seed=1  max score s'=5.8598  l=215.9459  saturated scores=0
+dtype=fp16 G=1  error of o vs float64 attention: relative L2 max over heads 3.483e-06, max abs 2.222e-07
+    start 15:04:39
+    end   16:15:23
+# [TB STAT] cycles: pass K 49366, softmax 8200, pass V 49375, total 107074
+# [TB CHECK] engine beats: 131072 returned, 0 mismatch, 0 swapped, 0 orphan
+# [TB CHECK] scores: 8192 produced, 0 differ from nmp_scores.hex
+# [TB SUMMARY] RESULT: PASS
+
+################  mxint8: compile + elaborate  ################
+    start 16:15:23
+    end   16:15:27
+
+################  mxint8  S=256  ################
+S=256 seed=1  max score s'=3.4442  l=37.2741  saturated scores=0
+dtype=mxint8 G=1  error of o vs float64 attention: relative L2 max over heads 1.560e-02, max abs 3.095e-03
+    start 16:15:27
+    end   16:16:32
+# [TB STAT] cycles: pass K 1038, softmax 264, pass V 930, total 2365
+# [TB CHECK] engine beats: 2112 returned, 0 mismatch, 0 swapped, 0 orphan
+# [TB CHECK] scores: 256 produced, 0 differ from nmp_scores.hex
+# [TB SUMMARY] RESULT: PASS
+
+################  mxint8  S=1024  ################
+S=1024 seed=1  max score s'=4.0609  l=97.6939  saturated scores=0
+dtype=mxint8 G=1  error of o vs float64 attention: relative L2 max over heads 1.655e-02, max abs 2.248e-03
+    start 16:16:32
+    end   16:18:41
+# [TB STAT] cycles: pass K 3669, softmax 1032, pass V 3668, total 8502
+# [TB CHECK] engine beats: 8448 returned, 0 mismatch, 0 swapped, 0 orphan
+# [TB CHECK] scores: 1024 produced, 0 differ from nmp_scores.hex
+# [TB SUMMARY] RESULT: PASS
+
+################  mxint8  S=2048  ################
+S=2048 seed=1  max score s'=4.8369  l=111.6798  saturated scores=0
+dtype=mxint8 G=1  error of o vs float64 attention: relative L2 max over heads 1.260e-02, max abs 1.359e-03
+    start 16:18:41
+    end   16:22:39
+# [TB STAT] cycles: pass K 6972, softmax 2056, pass V 7223, total 16384
+# [TB CHECK] engine beats: 16896 returned, 0 mismatch, 0 swapped, 0 orphan
+# [TB CHECK] scores: 2048 produced, 0 differ from nmp_scores.hex
+# [TB SUMMARY] RESULT: PASS
+
+################  mxint8  S=8192  ################
+S=8192 seed=1  max score s'=5.8542  l=216.7088  saturated scores=0
+dtype=mxint8 G=1  error of o vs float64 attention: relative L2 max over heads 1.331e-02, max abs 6.026e-04
+    start 16:22:40
+    end   19:35:41
+# [TB STAT] cycles: pass K 4000000, softmax 0, pass V 0, total 4000000
+# [TB CHECK] engine beats: 33792 returned, 0 mismatch, 0 swapped, 0 orphan
+# [TB CHECK] scores: 8125 produced, 1861 differ from nmp_scores.hex
+# [TB SUMMARY] RESULT: FAIL
+9 rows in /home/manuel/Dottorato/PHD_thesis/near_memory_processing/HBMController/doc/nmp/dse_calibration.csv
+
+==============================================================
+ done 19:35:41. Logs in doc/nmp/logs/sim_dse_*, table in doc/nmp/dse_calibration.csv
+==============================================================

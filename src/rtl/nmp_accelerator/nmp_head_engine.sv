@@ -26,6 +26,12 @@
 /* blocks of a token and PS1 the odd ones.                                           */
 /*                                                                                   */
 /* q_h is written beforehand through the q_wr_* port (8 beats of 16 fp16).           */
+/*                                                                                   */
+/* MXINT8 (define NMP_DTYPE_MXINT8): q, K and V are MXINT8, 32 int8 per beat and one */
+/* E8M0 scale per beat, so a token is 4 blocks at d = 128. The scales of q come      */
+/* through q_scale_wr_*; those of K and V are read from their scale regions by the   */
+/* address generator, ahead of the data (nmp_scale_buffer_mxint8). A scale beat      */
+/* returns with an id half the id space above the base of the segment.               */
 /* The engine owns the request port of its channel: reads only in v1, the            */
 /* KV cache is written by the host / testbench.                                      */
 /*************************************************************************************/
@@ -39,10 +45,16 @@ module nmp_head_engine (
     input  logic [P_NMP_BLK_IDX_WIDTH-1:0]    q_wr_idx_i,
     input  logic [P_DATA_WIDTH-1:0]           q_wr_data_i,
 
+    /* MXINT8 only (unused at fp16): the scales of q_h, E8M0, block j at byte j */
+    input  logic                              q_scale_wr_en_i,
+    input  logic [P_DATA_WIDTH-1:0]           q_scale_wr_data_i,
+
     /* Job */
     input  logic                              start_i,
     input  logic [P_NMP_BLK_ADDR_WIDTH-1:0]   base_k_blk_i,     /* first block of K_h (even)             */
     input  logic [P_NMP_BLK_ADDR_WIDTH-1:0]   base_v_blk_i,     /* first block of V_h (even)             */
+    input  logic [P_NMP_BLK_ADDR_WIDTH-1:0]   base_k_scale_blk_i, /* MXINT8: first scale beat of K_h (even) */
+    input  logic [P_NMP_BLK_ADDR_WIDTH-1:0]   base_v_scale_blk_i, /* MXINT8: first scale beat of V_h (even) */
     input  logic [P_NMP_SEQ_WIDTH-1:0]        seq_len_i,        /* S = tokens in the context (1 .. 2048) */
     output logic                              busy_o,
     output logic                              done_o,           /* one cycle pulse after the last o_tilde */
@@ -147,6 +159,7 @@ logic [2:0]                        r_state;
 /* Job registers */
 logic [P_NMP_BLK_ADDR_WIDTH-1:0]   r_base_k_blk;
 logic [P_NMP_BLK_ADDR_WIDTH-1:0]   r_base_v_blk;
+logic [P_NMP_BLK_ADDR_WIDTH-1:0]   r_base_v_scale_blk;          /* MXINT8                            */
 logic [P_NMP_SEQ_WIDTH-1:0]        r_seq_len;
 logic [P_NMP_BLK_ADDR_WIDTH-1:0]   n_blk_pass;                  /* 8 * S */
 
@@ -173,11 +186,30 @@ always @ ( posedge clock_i or negedge reset_ni ) begin
     end
 end
 
+/* MXINT8: scales of q_h, one E8M0 code per block */
+logic [P_NMP_MX_SCALE_W-1:0]       r_q_scale [0:P_NMP_BLK_PER_ROW-1];
+
+always @ ( posedge clock_i or negedge reset_ni ) begin
+    if ( reset_ni == 1'b0 ) begin
+        for ( integer i = 0; i < P_NMP_BLK_PER_ROW; i = i + 1 ) begin
+            r_q_scale[i] <= { P_NMP_MX_SCALE_W { 1'b0 } };
+        end
+    end
+    else begin
+        if ( q_scale_wr_en_i && ( P_NMP_DTYPE_MXINT8 != 0 ) ) begin
+            for ( integer i = 0; i < P_NMP_BLK_PER_ROW; i = i + 1 ) begin
+                r_q_scale[i] <= q_scale_wr_data_i[i*P_NMP_MX_SCALE_W +: P_NMP_MX_SCALE_W];
+            end
+        end
+    end
+end
+
 /*******************************/
 /* ADDRESS GENERATOR           */
 /*******************************/
 logic                              ag_start;
 logic [P_NMP_BLK_ADDR_WIDTH-1:0]   ag_base_blk;
+logic [P_NMP_BLK_ADDR_WIDTH-1:0]   ag_sc_base_blk;              /* MXINT8: scale beat of the segment's window 0, PS0 */
 logic                              ag_busy;
 logic                              ag_done;
 logic [P_NMP_INFLIGHT_WIDTH:0]     ag_outstanding;
@@ -185,6 +217,12 @@ logic [P_REQ_ID_WIDTH-1:0]         ag_next_req_id;
 logic [1:0]                        credit_return;
 logic                              acc0;                        /* beat on PS0 accepted this cycle  */
 logic                              acc1;                        /* beat on PS1 accepted this cycle  */
+logic                              sc_acc0;                     /* MXINT8: scale beat on PS0 accepted */
+logic                              sc_acc1;
+logic [P_NMP_MX_SLOTS-1:0]         sb_arrived0;                 /* MXINT8: scale buffer state         */
+logic [P_NMP_MX_SLOTS-1:0]         sb_arrived1;
+logic [P_NMP_MX_SLOTS-1:0]         sb_release0;
+logic [P_NMP_MX_SLOTS-1:0]         sb_release1;
 
 /*******************************/
 /* SEGMENTS OF A PASS          */
@@ -215,10 +253,15 @@ nmp_address_generator u_address_generator (
     .n_blk_i             (r_seg_n),                               /* one SEGMENT, not the pass */
     .busy_o              (ag_busy),
     .done_o              (ag_done),
-    .credit_ps0_i        (acc0),                                  /* a beat of PS0 consumed this cycle */
-    .credit_ps1_i        (acc1),
+    .credit_ps0_i        (acc0 | sc_acc0),                        /* a beat of PS0 consumed this cycle */
+    .credit_ps1_i        (acc1 | sc_acc1),
     .outstanding_o       (ag_outstanding),
     .next_req_id_o       (ag_next_req_id),
+    .sc_base_blk_i       (ag_sc_base_blk),
+    .sc_arrived_ps0_i    (sb_arrived0),
+    .sc_arrived_ps1_i    (sb_arrived1),
+    .sc_release_ps0_i    (sb_release0),
+    .sc_release_ps1_i    (sb_release1),
     .address_ps0_o       (address_ps0_o),
     .request_ps0_o       (request_ps0_o),
     .request_id_ps0_o    (request_id_ps0_o),
@@ -283,8 +326,8 @@ assign acc0  = rd_data_valid_ps0_i & r_pass_open & ( off0_ext < r_seg_n ) & ( of
 assign acc1  = rd_data_valid_ps1_i & r_pass_open & ( off1_ext < r_seg_n ) & ( off1[0] == 1'b1 );
 
 /* Beat dropped */
-assign drop0 = rd_data_valid_ps0_i & ~acc0;
-assign drop1 = rd_data_valid_ps1_i & ~acc1;
+assign drop0 = rd_data_valid_ps0_i & ~acc0 & ~sc_acc0;
+assign drop1 = rd_data_valid_ps1_i & ~acc1 & ~sc_acc1;
 
 /* Actual token, counted from the start of the PASS */
 assign tok0  = off0_abs[P_NMP_BLK_IDX_WIDTH +: P_NMP_SEQ_WIDTH];
@@ -294,8 +337,72 @@ assign tok1  = off1_abs[P_NMP_BLK_IDX_WIDTH +: P_NMP_SEQ_WIDTH];
 assign blk0  = off0_abs[P_NMP_BLK_IDX_WIDTH-1:0];
 assign blk1  = off1_abs[P_NMP_BLK_IDX_WIDTH-1:0];
 
-/* Credit to the address generator */
+/* Data beats consumed (scale beats are not counted here) */
 assign credit_return = { 1'b0, acc0 } + { 1'b0, acc1 };
+
+/*******************************/
+/* SCALE BEATS (MXINT8)        */
+/*******************************/
+/* A scale beat of the open segment returns with offset LP_SC_ID_OFF + 2k + 1
+   on PS0 and LP_SC_ID_OFF + 2k on PS1 (k = window of the segment), so it never
+   falls in the data window. Its slot is k mod P_NMP_MX_SLOTS. A data beat at
+   pass position b is block n = b >> 1 of its PS, in window n >> 5, at
+   position n mod 32 of that window.                                         */
+localparam logic [P_REQ_ID_WIDTH-1:0] LP_SC_ID_OFF  = P_REQ_ID_WIDTH'(1) << ( P_REQ_ID_WIDTH - 1 );
+localparam int                        LP_SC_MAX_OFF = 2 * ( LP_SEG_BLK / ( 2 * P_NMP_MX_WIN ) );   /* windows of a segment, both PS */
+
+logic [P_REQ_ID_WIDTH-1:0]         sc_off0;
+logic [P_REQ_ID_WIDTH-1:0]         sc_off1;
+logic [P_NMP_BLK_ADDR_WIDTH-1:0]   n0;                          /* block of PS0 in the pass          */
+logic [P_NMP_BLK_ADDR_WIDTH-1:0]   n1;
+logic [P_NMP_MX_SCALE_W-1:0]       sb_scale0;                   /* code of the data beat on PS0      */
+logic [P_NMP_MX_SCALE_W-1:0]       sb_scale1;
+
+assign sc_off0 = off0 - LP_SC_ID_OFF;
+assign sc_off1 = off1 - LP_SC_ID_OFF;
+assign n0      = off0_abs >> 1;
+assign n1      = off1_abs >> 1;
+
+generate
+    if ( P_NMP_DTYPE_MXINT8 != 0 ) begin : g_mx_scale
+        assign sc_acc0 = rd_data_valid_ps0_i & r_pass_open & ( sc_off0 < P_REQ_ID_WIDTH'(LP_SC_MAX_OFF) ) & ( sc_off0[0] == 1'b1 );
+        assign sc_acc1 = rd_data_valid_ps1_i & r_pass_open & ( sc_off1 < P_REQ_ID_WIDTH'(LP_SC_MAX_OFF) ) & ( sc_off1[0] == 1'b0 );
+
+        nmp_scale_buffer_mxint8 u_scale_buffer (
+            .clock_i        (clock_i),
+            .reset_ni       (reset_ni),
+            .clear_i        (ag_start),                         /* every job of the generator        */
+            .wr_valid_ps0_i (sc_acc0),
+            .wr_slot_ps0_i  (sc_off0[P_NMP_MX_SLOT_WIDTH:1]),
+            .wr_data_ps0_i  (rd_data_ps0_i),
+            .wr_valid_ps1_i (sc_acc1),
+            .wr_slot_ps1_i  (sc_off1[P_NMP_MX_SLOT_WIDTH:1]),
+            .wr_data_ps1_i  (rd_data_ps1_i),
+            .rd_valid_ps0_i (acc0),
+            .rd_slot_ps0_i  (n0[P_NMP_MX_WIN_WIDTH +: P_NMP_MX_SLOT_WIDTH]),
+            .rd_pos_ps0_i   (n0[P_NMP_MX_WIN_WIDTH-1:0]),
+            .rd_scale_ps0_o (sb_scale0),
+            .rd_valid_ps1_i (acc1),
+            .rd_slot_ps1_i  (n1[P_NMP_MX_WIN_WIDTH +: P_NMP_MX_SLOT_WIDTH]),
+            .rd_pos_ps1_i   (n1[P_NMP_MX_WIN_WIDTH-1:0]),
+            .rd_scale_ps1_o (sb_scale1),
+            .arrived_ps0_o  (sb_arrived0),
+            .arrived_ps1_o  (sb_arrived1),
+            .release_ps0_o  (sb_release0),
+            .release_ps1_o  (sb_release1)
+        );
+    end
+    else begin : g_fp16_scale
+        assign sc_acc0     = 1'b0;
+        assign sc_acc1     = 1'b0;
+        assign sb_scale0   = { P_NMP_MX_SCALE_W { 1'b0 } };
+        assign sb_scale1   = { P_NMP_MX_SCALE_W { 1'b0 } };
+        assign sb_arrived0 = { P_NMP_MX_SLOTS { 1'b0 } };
+        assign sb_arrived1 = { P_NMP_MX_SLOTS { 1'b0 } };
+        assign sb_release0 = { P_NMP_MX_SLOTS { 1'b0 } };
+        assign sb_release1 = { P_NMP_MX_SLOTS { 1'b0 } };
+    end
+endgenerate
 
 /*******************************/
 /* SCORE BUFFER (S x 32 bit)   */
@@ -342,6 +449,10 @@ logic [P_DATA_WIDTH-1:0]           r_b1_data;
 logic [P_NMP_SEQ_WIDTH-1:0]        r_b1_tok;
 logic [P_NMP_BLK_IDX_WIDTH-1:0]    r_b1_blk;
 logic [P_DATA_WIDTH-1:0]           r_b1_q;
+logic [P_NMP_MX_SCALE_W-1:0]       r_b0_scale;                  /* MXINT8: code of the beat          */
+logic [P_NMP_MX_SCALE_W-1:0]       r_b0_q_scale;                /* MXINT8: code of the q block       */
+logic [P_NMP_MX_SCALE_W-1:0]       r_b1_scale;
+logic [P_NMP_MX_SCALE_W-1:0]       r_b1_q_scale;
 logic [P_NMP_BLK_ADDR_WIDTH-1:0]   r_beats_accepted;
 
 always @ ( posedge clock_i or negedge reset_ni ) begin
@@ -356,6 +467,10 @@ always @ ( posedge clock_i or negedge reset_ni ) begin
         r_b1_tok         <= { P_NMP_SEQ_WIDTH { 1'b0 } };
         r_b1_blk         <= { P_NMP_BLK_IDX_WIDTH { 1'b0 } };
         r_b1_q           <= { P_DATA_WIDTH { 1'b0 } };
+        r_b0_scale       <= { P_NMP_MX_SCALE_W { 1'b0 } };
+        r_b0_q_scale     <= { P_NMP_MX_SCALE_W { 1'b0 } };
+        r_b1_scale       <= { P_NMP_MX_SCALE_W { 1'b0 } };
+        r_b1_q_scale     <= { P_NMP_MX_SCALE_W { 1'b0 } };
         r_beats_accepted <= { P_NMP_BLK_ADDR_WIDTH { 1'b0 } };
     end
     else begin
@@ -369,6 +484,10 @@ always @ ( posedge clock_i or negedge reset_ni ) begin
         r_b1_tok   <= tok1;
         r_b1_blk   <= blk1;
         r_b1_q     <= r_q[blk1];
+        r_b0_scale   <= sb_scale0;
+        r_b0_q_scale <= r_q_scale[blk0];
+        r_b1_scale   <= sb_scale1;
+        r_b1_q_scale <= r_q_scale[blk1];
         if ( r_pass_start ) begin                                /* a PASS, not a segment */
             r_beats_accepted <= { P_NMP_BLK_ADDR_WIDTH { 1'b0 } };
         end
@@ -396,43 +515,94 @@ logic signed [P_NMP_ACC_W-1:0]     la1_partial;
 logic [P_NMP_ELEM_PER_BEAT*P_NMP_ACC_W-1:0] la1_prod;
 logic                              la1_overflow;
 
-nmp_lane_array u_lanes_ps0 (
-    .clock_i      (clock_i),
-    .reset_ni     (reset_ni),
-    .beat_valid_i (r_b0_valid),
-    .beat_data_i  (r_b0_data),
-    .beat_tok_i   (r_b0_tok),
-    .beat_blk_i   (r_b0_blk),
-    .mode_v_i     (in_pass_v),
-    .q_chunk_i    (r_b0_q),
-    .p_fixed_i    (sb_data_out_0),                              /* p[tok0] of the beat now in r_b0_*, already Q1.31 */
-    .out_valid_o  (la0_valid),
-    .out_tok_o    (la0_tok),
-    .out_blk_o    (la0_blk),
-    .out_mode_v_o (la0_mode_v),
-    .partial_o    (la0_partial),
-    .prod_o       (la0_prod),
-    .overflow_o   (la0_overflow)
-);
+generate
+    if ( P_NMP_DTYPE_MXINT8 != 0 ) begin : g_lanes_mxint8
 
-nmp_lane_array u_lanes_ps1 (
-    .clock_i      (clock_i),
-    .reset_ni     (reset_ni),
-    .beat_valid_i (r_b1_valid),
-    .beat_data_i  (r_b1_data),
-    .beat_tok_i   (r_b1_tok),
-    .beat_blk_i   (r_b1_blk),
-    .mode_v_i     (in_pass_v),
-    .q_chunk_i    (r_b1_q),
-    .p_fixed_i    (sb_data_out_1),
-    .out_valid_o  (la1_valid),
-    .out_tok_o    (la1_tok),
-    .out_blk_o    (la1_blk),
-    .out_mode_v_o (la1_mode_v),
-    .partial_o    (la1_partial),
-    .prod_o       (la1_prod),
-    .overflow_o   (la1_overflow)
-);
+        `NMP_MX_LANE_ARRAY u_lanes_ps0 (
+            .clock_i      (clock_i),
+            .reset_ni     (reset_ni),
+            .beat_valid_i (r_b0_valid),
+            .beat_data_i  (r_b0_data),
+            .beat_scale_i (r_b0_scale),
+            .beat_tok_i   (r_b0_tok),
+            .beat_blk_i   (r_b0_blk),
+            .mode_v_i     (in_pass_v),
+            .q_chunk_i    (r_b0_q),
+            .q_scale_i    (r_b0_q_scale),
+            .p_fixed_i    (sb_data_out_0),                      /* p[tok0] of the beat now in r_b0_*, already Q1.31 */
+            .out_valid_o  (la0_valid),
+            .out_tok_o    (la0_tok),
+            .out_blk_o    (la0_blk),
+            .out_mode_v_o (la0_mode_v),
+            .partial_o    (la0_partial),
+            .prod_o       (la0_prod),
+            .overflow_o   (la0_overflow)
+        );
+
+        `NMP_MX_LANE_ARRAY u_lanes_ps1 (
+            .clock_i      (clock_i),
+            .reset_ni     (reset_ni),
+            .beat_valid_i (r_b1_valid),
+            .beat_data_i  (r_b1_data),
+            .beat_scale_i (r_b1_scale),
+            .beat_tok_i   (r_b1_tok),
+            .beat_blk_i   (r_b1_blk),
+            .mode_v_i     (in_pass_v),
+            .q_chunk_i    (r_b1_q),
+            .q_scale_i    (r_b1_q_scale),
+            .p_fixed_i    (sb_data_out_1),
+            .out_valid_o  (la1_valid),
+            .out_tok_o    (la1_tok),
+            .out_blk_o    (la1_blk),
+            .out_mode_v_o (la1_mode_v),
+            .partial_o    (la1_partial),
+            .prod_o       (la1_prod),
+            .overflow_o   (la1_overflow)
+        );
+
+    end
+    else begin : g_lanes_fp16
+
+        nmp_lane_array u_lanes_ps0 (
+            .clock_i      (clock_i),
+            .reset_ni     (reset_ni),
+            .beat_valid_i (r_b0_valid),
+            .beat_data_i  (r_b0_data),
+            .beat_tok_i   (r_b0_tok),
+            .beat_blk_i   (r_b0_blk),
+            .mode_v_i     (in_pass_v),
+            .q_chunk_i    (r_b0_q),
+            .p_fixed_i    (sb_data_out_0),                              /* p[tok0] of the beat now in r_b0_*, already Q1.31 */
+            .out_valid_o  (la0_valid),
+            .out_tok_o    (la0_tok),
+            .out_blk_o    (la0_blk),
+            .out_mode_v_o (la0_mode_v),
+            .partial_o    (la0_partial),
+            .prod_o       (la0_prod),
+            .overflow_o   (la0_overflow)
+        );
+
+        nmp_lane_array u_lanes_ps1 (
+            .clock_i      (clock_i),
+            .reset_ni     (reset_ni),
+            .beat_valid_i (r_b1_valid),
+            .beat_data_i  (r_b1_data),
+            .beat_tok_i   (r_b1_tok),
+            .beat_blk_i   (r_b1_blk),
+            .mode_v_i     (in_pass_v),
+            .q_chunk_i    (r_b1_q),
+            .p_fixed_i    (sb_data_out_1),
+            .out_valid_o  (la1_valid),
+            .out_tok_o    (la1_tok),
+            .out_blk_o    (la1_blk),
+            .out_mode_v_o (la1_mode_v),
+            .partial_o    (la1_partial),
+            .prod_o       (la1_prod),
+            .overflow_o   (la1_overflow)
+        );
+
+    end
+endgenerate
 
 /*******************************/
 /* TOKEN TABLE (K pass)        */
@@ -699,6 +869,8 @@ always @ ( posedge clock_i or negedge reset_ni ) begin
         r_pass_open      <= 1'b0;
         ag_start         <= 1'b0;
         ag_base_blk      <= { P_NMP_BLK_ADDR_WIDTH { 1'b0 } };
+        ag_sc_base_blk   <= { P_NMP_BLK_ADDR_WIDTH { 1'b0 } };
+        r_base_v_scale_blk <= { P_NMP_BLK_ADDR_WIDTH { 1'b0 } };
         tt_clear         <= 1'b0;
         oa_clear         <= 1'b0;
         r_l              <= { LP_L_W { 1'b0 } };
@@ -730,8 +902,10 @@ always @ ( posedge clock_i or negedge reset_ni ) begin
                 if ( start_i ) begin
                     r_base_k_blk     <= base_k_blk_i;
                     r_base_v_blk     <= base_v_blk_i;
+                    r_base_v_scale_blk <= base_v_scale_blk_i;
                     r_seq_len        <= seq_len_i;
                     ag_base_blk      <= base_k_blk_i;
+                    ag_sc_base_blk   <= base_k_scale_blk_i;
                     ag_start         <= 1'b1;                    /* generator latches base/n on the next edge */
                     r_pass_start     <= 1'b1;
                     r_seg_base_off   <= { P_NMP_BLK_ADDR_WIDTH { 1'b0 } };
@@ -753,6 +927,7 @@ always @ ( posedge clock_i or negedge reset_ni ) begin
                     r_seg_base_off <= seg_end;
                     r_seg_n        <= next_seg_n;
                     ag_base_blk    <= ag_base_blk + r_seg_n;
+                    ag_sc_base_blk <= ag_sc_base_blk + ( r_seg_n >> P_NMP_MX_WIN_WIDTH );   /* one scale beat per 32 blocks */
                     ag_start       <= 1'b1;
                     r_base_req_id  <= ag_next_req_id;
                 end
@@ -789,6 +964,7 @@ always @ ( posedge clock_i or negedge reset_ni ) begin
                    stages of nmp_exp2 are still full when the last read goes out */
                 if ( r_p_written == r_seq_len ) begin
                     ag_base_blk    <= r_base_v_blk;
+                    ag_sc_base_blk <= r_base_v_scale_blk;
                     ag_start       <= 1'b1;
                     r_pass_start   <= 1'b1;
                     r_seg_base_off <= { P_NMP_BLK_ADDR_WIDTH { 1'b0 } };
@@ -805,6 +981,7 @@ always @ ( posedge clock_i or negedge reset_ni ) begin
                     r_seg_base_off <= seg_end;
                     r_seg_n        <= next_seg_n;
                     ag_base_blk    <= ag_base_blk + r_seg_n;
+                    ag_sc_base_blk <= ag_sc_base_blk + ( r_seg_n >> P_NMP_MX_WIN_WIDTH );
                     ag_start       <= 1'b1;
                     r_base_req_id  <= ag_next_req_id;
                 end

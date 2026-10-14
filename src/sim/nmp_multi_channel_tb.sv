@@ -183,9 +183,13 @@ generate
             .q_wr_en_i            (q_wr_en[gc]),
             .q_wr_idx_i           (q_wr_idx[gc]),
             .q_wr_data_i          (q_wr_data[gc]),
+            .q_scale_wr_en_i      (1'b0),                   // fp16 only
+            .q_scale_wr_data_i    ('0),
             .start_i              (eng_start[gc]),
             .base_k_blk_i         (BASE_K_BLK),
             .base_v_blk_i         (BASE_V_BLK),
+            .base_k_scale_blk_i   ('0),
+            .base_v_scale_blk_i   ('0),
             .seq_len_i            (eng_seq_len[gc]),
             .busy_o               (eng_busy[gc]),
             .done_o               (eng_done[gc]),

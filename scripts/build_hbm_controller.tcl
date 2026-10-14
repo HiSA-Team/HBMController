@@ -38,6 +38,8 @@ add_files -norecurse -fileset sources_1 -copy_to $project_dir/$project.srcs/sour
     $src_dir/rtl/nmp_accelerator/nmp_exp2_lut.svh \
     $src_dir/rtl/nmp_accelerator/nmp_address_generator.sv \
     $src_dir/rtl/nmp_accelerator/nmp_lane_array.sv \
+    $src_dir/rtl/nmp_accelerator/nmp_lane_array_mxint8.sv \
+    $src_dir/rtl/nmp_accelerator/nmp_scale_buffer_mxint8.sv \
     $src_dir/rtl/nmp_accelerator/nmp_token_table.sv \
     $src_dir/rtl/nmp_accelerator/nmp_output_acc.sv \
     $src_dir/rtl/nmp_accelerator/nmp_exp2.sv \

@@ -23,6 +23,12 @@
 //   nmp_seq_len.hex  nmp_q.hex  nmp_k.hex  nmp_v.hex  nmp_scores.hex
 //   nmp_otilde.hex   nmp_lm.hex  nmp_ref.hex
 //
+// MXINT8 (define NMP_DTYPE_MXINT8, vectors from nmp_gen_vectors.py --dtype mxint8):
+// q, K and V are int8 beats; the scales of q come from nmp_q_scale.hex and go in
+// through q_scale_wr_*, those of K and V (nmp_k_scale.hex, nmp_v_scale.hex) are
+// preloaded into their own regions, BASE_KS_BLK and BASE_VS_BLK, which the engine
+// reads by itself.
+//
 // The engine emits (o~, l, m), not the normalised head. o~, l and m are checked
 // bit for bit; o = o~/l is then reconstructed here, the way a consumer would,
 // and compared with nmp_ref.hex within REL_TOL.
@@ -51,6 +57,10 @@ module nmp_head_engine_tb(
     // Block index of the two regions (even, 8-aligned): K at row 0, V 2 MiB later
     localparam logic [P_NMP_BLK_ADDR_WIDTH-1:0] BASE_K_BLK = 24'h000000;
     localparam logic [P_NMP_BLK_ADDR_WIDTH-1:0] BASE_V_BLK = 24'h800000;   /* half the channel: K may grow to 2^23 blocks */
+    // MXINT8: scale regions, one scale beat per 32 blocks of a PS
+    localparam logic [P_NMP_BLK_ADDR_WIDTH-1:0] BASE_KS_BLK = 24'h400000;
+    localparam logic [P_NMP_BLK_ADDR_WIDTH-1:0] BASE_VS_BLK = 24'hC00000;
+    localparam int    MAX_SC        = 2 * ((MAX_BLK + 2*P_NMP_MX_WIN - 1) / (2*P_NMP_MX_WIN));
     // Idle cycles between the preload and the start of the engine
     localparam int    SETTLE_CYCLES = 500;
     // Relative tolerance on o_h. Everything up to the accumulators is integer and bit exact
@@ -175,6 +185,8 @@ end
 logic                              q_wr_en;
 logic [P_NMP_BLK_IDX_WIDTH-1:0]    q_wr_idx;
 logic [255:0]                      q_wr_data;
+logic                              q_scale_wr_en;
+logic [255:0]                      q_scale_wr_data;
 logic                              eng_start;
 logic [P_NMP_SEQ_WIDTH-1:0]        eng_seq_len;
 wire                               eng_busy;
@@ -194,9 +206,13 @@ nmp_head_engine u_engine (
     .q_wr_en_i            (q_wr_en),
     .q_wr_idx_i           (q_wr_idx),
     .q_wr_data_i          (q_wr_data),
+    .q_scale_wr_en_i      (q_scale_wr_en),
+    .q_scale_wr_data_i    (q_scale_wr_data),
     .start_i              (eng_start),
     .base_k_blk_i         (BASE_K_BLK),
     .base_v_blk_i         (BASE_V_BLK),
+    .base_k_scale_blk_i   (BASE_KS_BLK),
+    .base_v_scale_blk_i   (BASE_VS_BLK),
     .seq_len_i            (eng_seq_len),
     .busy_o               (eng_busy),
     .done_o               (eng_done),
@@ -242,6 +258,10 @@ logic [31:0]  seq_len_mem [0:0];
 logic [255:0] q_mem       [0:P_NMP_BLK_PER_ROW-1];
 logic [255:0] k_mem       [0:MAX_BLK-1];
 logic [255:0] v_mem       [0:MAX_BLK-1];
+logic [255:0] q_sc_mem    [0:0];                   // MXINT8: scales of q
+logic [255:0] k_sc_mem    [0:MAX_SC-1];            // MXINT8: scale beats of K
+logic [255:0] v_sc_mem    [0:MAX_SC-1];            // MXINT8: scale beats of V
+int unsigned  n_sc = 0;                            // MXINT8: scale beats per region
 logic [31:0]  score_mem   [0:MAX_S-1];
 logic [31:0]  ref_mem     [0:P_NMP_D_HEAD-1];      // o = o~/l, end to end reference
 logic [31:0]  otilde_mem  [0:P_NMP_D_HEAD-1];      // o~, what the engine emits
@@ -291,6 +311,8 @@ initial begin
     q_wr_en          = 1'b0;
     q_wr_idx         = '0;
     q_wr_data        = '0;
+    q_scale_wr_en    = 1'b0;
+    q_scale_wr_data  = '0;
     eng_start        = 1'b0;
     eng_seq_len      = '0;
     for (int i = 0; i < P_NMP_D_HEAD; i++) begin
@@ -308,6 +330,13 @@ initial begin
     S = seq_len_mem[0];
     if (S < 1 || S > MAX_S)
         $fatal(1, "nmp_head_engine_tb: bad seq_len %0d in nmp_seq_len.hex", S);
+`ifdef NMP_DTYPE_MXINT8
+    $readmemh("nmp_q_scale.hex", q_sc_mem);
+    $readmemh("nmp_k_scale.hex", k_sc_mem);
+    $readmemh("nmp_v_scale.hex", v_sc_mem);
+    n_sc = 2 * ((S*P_NMP_BLK_PER_ROW + 2*P_NMP_MX_WIN - 1) / (2*P_NMP_MX_WIN));
+    $display("[TB] MXINT8: %0d scale beats per region, K scales at blk %0d, V scales at blk %0d", n_sc, BASE_KS_BLK, BASE_VS_BLK);
+`endif
     $display("[TB] S=%0d tokens, %0d blocks per region, K at blk %0d, V at blk %0d", S, S*P_NMP_BLK_PER_ROW, BASE_K_BLK, BASE_V_BLK);
 end
 
@@ -321,14 +350,19 @@ logic        readback_go   = 1'b0;
 logic        readback_done = 1'b0;
 int unsigned pre_idx       = 0;         // next block to present, 0 .. 2*S*8-1
 
+// Preload order: K blocks, V blocks, then (MXINT8 only) K scale beats, V scale beats
 function automatic logic [P_NMP_BLK_ADDR_WIDTH-1:0] f_pre_blk(input int unsigned idx);
-    if (idx < S*P_NMP_BLK_PER_ROW) return BASE_K_BLK + idx[P_NMP_BLK_ADDR_WIDTH-1:0];
-    else                           return BASE_V_BLK + (idx - S*P_NMP_BLK_PER_ROW);
+    if (idx < S*P_NMP_BLK_PER_ROW)          return BASE_K_BLK + idx[P_NMP_BLK_ADDR_WIDTH-1:0];
+    else if (idx < 2*S*P_NMP_BLK_PER_ROW)   return BASE_V_BLK + (idx - S*P_NMP_BLK_PER_ROW);
+    else if (idx < 2*S*P_NMP_BLK_PER_ROW + n_sc) return BASE_KS_BLK + (idx - 2*S*P_NMP_BLK_PER_ROW);
+    else                                    return BASE_VS_BLK + (idx - 2*S*P_NMP_BLK_PER_ROW - n_sc);
 endfunction
 
 function automatic logic [255:0] f_pre_data(input int unsigned idx);
-    if (idx < S*P_NMP_BLK_PER_ROW) return k_mem[idx];
-    else                           return v_mem[idx - S*P_NMP_BLK_PER_ROW];
+    if (idx < S*P_NMP_BLK_PER_ROW)          return k_mem[idx];
+    else if (idx < 2*S*P_NMP_BLK_PER_ROW)   return v_mem[idx - S*P_NMP_BLK_PER_ROW];
+    else if (idx < 2*S*P_NMP_BLK_PER_ROW + n_sc) return k_sc_mem[idx - 2*S*P_NMP_BLK_PER_ROW];
+    else                                    return v_sc_mem[idx - 2*S*P_NMP_BLK_PER_ROW - n_sc];
 endfunction
 
 always @(posedge ch0_clk) begin
@@ -339,7 +373,7 @@ always @(posedge ch0_clk) begin
             tb_request_id <= tb_request_id + 1'b1;
         end
         if (~tb_request_valid || tb_accepted) begin
-            if (pre_idx < 2*S*P_NMP_BLK_PER_ROW) begin
+            if (pre_idx < 2*S*P_NMP_BLK_PER_ROW + 2*n_sc) begin
                 tb_address       <= f_nmp_blk_to_addr(f_pre_blk(pre_idx));
                 tb_data          <= f_pre_data(pre_idx);
                 tb_request       <= (preload_go && !preload_done) ? P_WRT_REQ : P_RD_REQ;
@@ -443,7 +477,7 @@ initial begin
     $display("[TB] channel 0 controller out of reset at %0t", $time);
 
     // 2. preload K_h then V_h
-    $display("[TB] preload: %0d blocks (K from blk %0d, V from blk %0d) at %0t", 2*S*P_NMP_BLK_PER_ROW, BASE_K_BLK, BASE_V_BLK, $time);
+    $display("[TB] preload: %0d blocks (K from blk %0d, V from blk %0d) at %0t", 2*S*P_NMP_BLK_PER_ROW + 2*n_sc, BASE_K_BLK, BASE_V_BLK, $time);
     preload_go = 1'b1;
     wait (preload_done === 1'b1);
     $display("[TB] preload done: %0d writes accepted at %0t", n_wr_issued, $time);
@@ -477,6 +511,12 @@ initial begin
         @(posedge ch0_clk);
     end
     q_wr_en <= 1'b0;
+`ifdef NMP_DTYPE_MXINT8
+    q_scale_wr_en   <= 1'b1;
+    q_scale_wr_data <= q_sc_mem[0];
+    @(posedge ch0_clk);
+    q_scale_wr_en   <= 1'b0;
+`endif
     @(posedge ch0_clk);
     eng_seq_len <= S[P_NMP_SEQ_WIDTH-1:0];
     eng_start   <= 1'b1;

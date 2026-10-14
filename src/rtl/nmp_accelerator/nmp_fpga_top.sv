@@ -123,9 +123,13 @@ nmp_head_engine u_engine (
     .q_wr_en_i            (q_wr_en),
     .q_wr_idx_i           (q_wr_idx),
     .q_wr_data_i          (q_wr_data),
+    .q_scale_wr_en_i      (1'b0),                               /* MXINT8 scales: not used in this top */
+    .q_scale_wr_data_i    ({ P_DATA_WIDTH { 1'b0 } }),
     .start_i              (eng_start),
     .base_k_blk_i         (LP_BASE_K_BLK),
     .base_v_blk_i         (LP_BASE_V_BLK),
+    .base_k_scale_blk_i   ({ P_NMP_BLK_ADDR_WIDTH { 1'b0 } }),
+    .base_v_scale_blk_i   ({ P_NMP_BLK_ADDR_WIDTH { 1'b0 } }),
     .seq_len_i            (LP_SEQ_LEN),
     .busy_o               (eng_busy),
     .done_o               (eng_done),

@@ -42,6 +42,8 @@ file mkdir $out
 set sources [list \
     "$src/nmp_accelerator/nmp_address_generator.sv" \
     "$src/nmp_accelerator/nmp_lane_array.sv" \
+    "$src/nmp_accelerator/nmp_lane_array_mxint8.sv" \
+    "$src/nmp_accelerator/nmp_scale_buffer_mxint8.sv" \
     "$src/nmp_accelerator/nmp_token_table.sv" \
     "$src/nmp_accelerator/nmp_output_acc.sv" \
     "$src/nmp_accelerator/nmp_exp2.sv" \

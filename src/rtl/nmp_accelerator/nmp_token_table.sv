@@ -8,18 +8,19 @@
 /*                                                                            */
 /* Accumulators for the tokens that have at least one beat in flight. Beats   */
 /* of a token arrive in any order and interleaved with other tokens; each one */
-/* adds its partial (the sum of 16 aligned products) to the entry of its      */
-/* token and sets the bit of its block. When all 8 bits are set the score is  */
-/* complete: it goes out through a small queue and the entry is freed.        */
+/* adds its partial (the dot product of its block, from the lane array) to    */
+/* the entry of its token and sets the bit of its block. When all the         */
+/* P_NMP_BLK_PER_ROW bits are set (d = 128: 8 at fp16, 4 at MXINT8) the score */
+/* is complete: it goes out through a small queue and the entry is freed.     */
 /*                                                                            */
 /* The entry is t mod P_NMP_TOK_TABLE_LEN. An entry lives from the first beat */
-/* of its token to the last, so the span of open tokens is the issue window   */
-/* (2048/d tokens) PLUS what the generator issues while the slowest beat of a */
-/* token is still on its way back (~2100/d tokens after a refresh, measured). */
-/* LEN = 8192/d covers twice that: see nmp_accelerator.svh. If two different  */
-/* tokens ever share an entry the table merges them, one retires with a wrong */
-/* score, the other never retires and the K pass deadlocks - the DEBUG checks */
-/* below catch it on the spot.                                                */
+/* of its token to the last, so the open tokens cover a window of BLOCKS: the */
+/* blocks in flight PLUS what the generator issues while the slowest beat of  */
+/* a token is still on its way back (after a refresh). LEN is twice that      */
+/* window divided by the blocks of a token: see nmp_accelerator.svh. If two   */
+/* different tokens ever share an entry the table merges them, one retires    */
+/* with a wrong score, the other never retires and the K pass deadlocks - the */
+/* DEBUG checks below catch it on the spot.                                   */
 /*                                                                            */
 /* Two input ports (one per PS). Both may hit the same entry in the same      */
 /* cycle: the entry then takes both partials. Two different tokens may also   */
@@ -399,17 +400,16 @@ always @ ( posedge clock_i or negedge reset_ni ) begin
 end
 
 `ifdef DEBUG
-/* Entry aliasing probe (2026-09-16).
-   The entry is t mod P_NMP_TOK_TABLE_LEN, and the header of this file argues
-   that the tokens in flight span at most 18 consecutive values so 32 entries
-   never collide. That argument is about ISSUE order. What actually matters is
-   COMPLETION order: a beat stuck behind a row activation can belong to a token
-   far behind the one the engine has already moved on to. Any address mapping
-   that spreads accesses across more rows widens that span.
+/* Entry aliasing probe.
+   The entry is t mod P_NMP_TOK_TABLE_LEN. What sets the span of open tokens
+   is COMPLETION order, not issue order: a beat held behind a row activation
+   or a refresh can belong to a token far behind the one the generator has
+   already moved on to. Any address mapping that spreads accesses across more
+   rows widens that span.
 
-   dbg_tok remembers which token owns each occupied entry, so we can see the
-   aliasing directly instead of inferring it from wrong scores, and we can size
-   the table from a measured number.
+   dbg_tok remembers which token owns each occupied entry, so aliasing is seen
+   directly instead of inferred from wrong scores, together with the worst
+   token distance: the size of the table comes from that measured number.
    DEBUG only: nothing here is synthesised. */
 logic [P_NMP_SEQ_WIDTH-1:0]  dbg_tok  [P_NMP_TOK_TABLE_LEN];
 logic [P_NMP_TOK_TABLE_LEN-1:0] dbg_occ;

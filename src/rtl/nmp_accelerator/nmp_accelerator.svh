@@ -22,12 +22,54 @@
 /* boundaries (fp16 in, fp32 out) and, until step 2, in the softmax scan.     */
 /******************************************************************************/
 
-/* Element format (fp16) and geometry of a head */
-localparam       P_NMP_ELEM_WIDTH        = 16;                                     /* fp16                            */
-localparam       P_NMP_ELEM_PER_BEAT     = P_DATA_WIDTH / P_NMP_ELEM_WIDTH;        /* 16 elements per 32 B block      */
+/* Element format. fp16 by default; with the define NMP_DTYPE_MXINT8 the
+   elements of q, K and V are MXINT8 (OCP Microscaling v1.0): int8 elements,
+   32 per beat, and one E8M0 scale per block of 32 elements, so a block is
+   exactly one beat of one pseudo-channel.                                    */
+`ifdef NMP_DTYPE_MXINT8
+localparam       P_NMP_DTYPE_MXINT8      = 1;
+`else
+localparam       P_NMP_DTYPE_MXINT8      = 0;
+`endif
+
+/* MXINT8 block scale: E8M0 code c, X = 2^(c - 127). The int8 element P is
+   read as P / 64, so an element is worth P * 2^(c - 127 - 6).               */
+localparam       P_NMP_MX_SCALE_W        = 8;
+localparam       P_NMP_MX_SCALE_BIAS     = 127;
+localparam       P_NMP_MX_ELEM_FRAC      = 6;
+
+/* MXINT8 pass V, where the block scale of v is applied. By default p_t is
+   shifted once per beat, by the scale plus P_NMP_MX_PSH_GUARD guard bits, and
+   each lane multiplies the shifted p_t by Pv and drops the guard bits
+   (nmp_lane_array_mxint8_preshift). With the define NMP_MX_V_POSTSHIFT each
+   lane shifts its own product p_t * Pv to the grid instead
+   (nmp_lane_array_mxint8, 32 shifts per beat).                               */
+`ifdef NMP_MX_V_POSTSHIFT
+`define NMP_MX_LANE_ARRAY nmp_lane_array_mxint8
+`else
+`define NMP_MX_LANE_ARRAY nmp_lane_array_mxint8_preshift
+`endif
+localparam       P_NMP_MX_PSH_GUARD      = 8;                                      /* guard bits below the grid       */
+
+/* MXINT8 scale layout in memory. A beat of a scale region carries the 32
+   scales of a WINDOW: 32 consecutive blocks of the same pseudo-channel.
+   Window w of PS p is the beat at (scale base + 2w + p), so it lives on PS p
+   itself; its byte i is the scale of block 64w + 2i + p of the pass.
+   The engine keeps P_NMP_MX_SLOTS windows per PS on chip and reads them in
+   bursts of P_NMP_MX_SLOTS scale beats, before the data that needs them: a
+   burst walks the scale region sequentially, and between two bursts the data
+   stream runs on its own rows without interruption.                         */
+localparam       P_NMP_MX_WIN            = 32;                                     /* blocks of one PS per scale beat */
+localparam       P_NMP_MX_WIN_WIDTH      = $clog2(P_NMP_MX_WIN);                   /* 5                               */
+localparam       P_NMP_MX_SLOTS          = 32;                                     /* windows on chip per PS, = burst */
+localparam       P_NMP_MX_SLOT_WIDTH     = $clog2(P_NMP_MX_SLOTS);                 /* 5                               */
+
+/* Element format and geometry of a head */
+localparam       P_NMP_ELEM_WIDTH        = P_NMP_DTYPE_MXINT8 ? 8 : 16;            /* int8 or fp16                    */
+localparam       P_NMP_ELEM_PER_BEAT     = P_DATA_WIDTH / P_NMP_ELEM_WIDTH;        /* 32 or 16 elements per 32 B block*/
 localparam       P_NMP_D_HEAD            = 128;                                    /* head dimension (OPT-6.7B)       */
-localparam       P_NMP_BLK_PER_ROW       = P_NMP_D_HEAD / P_NMP_ELEM_PER_BEAT;     /* 8 blocks per k_t (or v_t)       */
-localparam       P_NMP_BLK_IDX_WIDTH     = $clog2(P_NMP_BLK_PER_ROW);              /* 3                               */
+localparam       P_NMP_BLK_PER_ROW       = P_NMP_D_HEAD / P_NMP_ELEM_PER_BEAT;     /* blocks per k_t: 8 fp16, 4 MXINT8*/
+localparam       P_NMP_BLK_IDX_WIDTH     = $clog2(P_NMP_BLK_PER_ROW);              /* 3 at fp16, 2 at MXINT8          */
 
 /* C = log2(e)/sqrt(d) as Q0.32: the constant the score scaling multiplies by.
    It DEPENDS ON d, so it has to move whenever P_NMP_D_HEAD moves - that is the
@@ -98,25 +140,24 @@ localparam       P_NMP_INFLIGHT_MAX      = 2 * P_RD_ID_BUFFER_LEN;              
 localparam       P_NMP_INFLIGHT_WIDTH    = $clog2(P_NMP_INFLIGHT_MAX);             /* 7                               */
 
 /* Entries of the token table. The table is indexed by t mod LEN, and an entry
-   lives from the FIRST beat of its token that comes back to the LAST. Two
-   things set that span:
-   1. issue order: at most P_NMP_INFLIGHT_MAX = 128 beats are in flight and a
-      token is d/16 of them, so at most 2048/d consecutive tokens are open by
-      construction (16 at d = 128);
+   lives from the FIRST beat of its token that comes back to the LAST. The
+   open entries cover a window of BLOCKS whose size depends neither on d nor
+   on the element format:
+   1. issue order: at most P_NMP_INFLIGHT_MAX = 128 blocks are in flight;
    2. return order: the two pseudo-channels and the sixteen banks return out
-      of order, and after a refresh one PS can lag the other by ~100 cycles.
-      While a token waits for its last beat the generator keeps issuing, at
-      ~1.3 blocks/cycle, so the span grows by ~130/(d/16) = 2100/d tokens.
-   Measured 2026-09-17 at d = 128, S = 4096: a token lived 176 cycles and the
-   span reached 33 > 32 - two different tokens on one entry, the table merged
-   them, one retired with the wrong score and the other never retired (K pass
-   deadlock). The 2026-09-16 failure at d = 64 was the same thing.
-   So LEN = 8192/d: twice the sum of the two terms, and a power of two so the
-   index stays a bit slice. Floored at 32, which only matters for d >= 512
-   where the span is a handful of tokens. The table is not on any throughput
-   path, so its size does not change a single cycle.                          */
-localparam       P_NMP_TOK_TABLE_LEN     = ( ( 8192 / P_NMP_D_HEAD ) > 32 ) ? ( 8192 / P_NMP_D_HEAD ) : 32;
-localparam       P_NMP_TOK_TABLE_WIDTH   = $clog2(P_NMP_TOK_TABLE_LEN);            /* 5                               */
+      of order, and after a refresh one PS can lag the other by ~100 cycles
+      while the generator keeps issuing at ~1.3 blocks/cycle: ~130 blocks.
+   A token is P_NMP_BLK_PER_ROW blocks (d/16 at fp16, d/32 at MXINT8), so the
+   open tokens span ~260 / P_NMP_BLK_PER_ROW consecutive values: ~32 at fp16
+   and ~65 at MXINT8 for d = 128. Two open tokens on the same entry are
+   merged: one retires with a wrong score, the other never retires and the K
+   pass deadlocks.
+   LEN = 512 / P_NMP_BLK_PER_ROW: twice that span, and a power of two so the
+   index stays a bit slice (d = 128: 64 at fp16, 128 at MXINT8). Floored at
+   32, which only matters for large d, where the span is a handful of tokens.
+   The table is not on any throughput path: its size does not change a cycle. */
+localparam       P_NMP_TOK_TABLE_LEN     = ( ( 512 / P_NMP_BLK_PER_ROW ) > 32 ) ? ( 512 / P_NMP_BLK_PER_ROW ) : 32;
+localparam       P_NMP_TOK_TABLE_WIDTH   = $clog2(P_NMP_TOK_TABLE_LEN);            /* 6 at fp16, 7 at MXINT8 (d = 128)*/
 
 /* Head output: P_NMP_D_HEAD values */
 localparam       P_NMP_OUT_IDX_WIDTH     = $clog2(P_NMP_D_HEAD);                   /* 7                               */

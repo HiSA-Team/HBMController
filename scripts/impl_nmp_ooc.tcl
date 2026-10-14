@@ -21,6 +21,14 @@
 #   plus util_route_<T>.rpt and the checkpoint route_<T>.dcp.
 #
 # Same sources, same part logic and same clock constraint as synth_nmp_ooc.tcl.
+#
+# Element format: fp16 by default; NMP_DTYPE=mxint8 in the environment builds
+# the MXINT8 engine (define NMP_DTYPE_MXINT8) and writes to build/nmp_impl_mxint8/.
+#   NMP_DTYPE=mxint8 vivado -mode batch -source scripts/impl_nmp_ooc.tcl
+# MXINT8 pass V shifts p_t before the products by default; with each product
+# shifted after the multiplication instead (define NMP_MX_V_POSTSHIFT),
+# written to build/nmp_impl_mxint8_postshift/:
+#   NMP_DTYPE=mxint8 NMP_MX_VARIANT=postshift vivado -mode batch -source scripts/impl_nmp_ooc.tcl
 # -----------------------------------------------------------------------------
 
 set part [expr {[info exists ::env(NMP_PART)] ? $::env(NMP_PART) : "xcu280-fsvh2892-2L-e"}]
@@ -33,14 +41,24 @@ foreach a $argv {
     if { $a eq "diag" } { set diag 1 } elseif { $a eq "pblock" } { set pblock 1 } else { set T $a }
 }
 
+set dtype [expr {[info exists ::env(NMP_DTYPE)] ? $::env(NMP_DTYPE) : "fp16"}]
+set defines [list NMP_NO_STATS]
+if { $dtype eq "mxint8" } { lappend defines NMP_DTYPE_MXINT8 } elseif { $dtype ne "fp16" } { error "NMP_DTYPE must be fp16 or mxint8" }
+set variant [expr {[info exists ::env(NMP_MX_VARIANT)] ? $::env(NMP_MX_VARIANT) : ""}]
+if { $variant eq "postshift" && $dtype eq "mxint8" } { lappend defines NMP_MX_V_POSTSHIFT } elseif { $variant ne "" } { error "NMP_MX_VARIANT must be empty, or postshift with NMP_DTYPE=mxint8" }
+
 set root [file normalize [file join [file dirname [info script]] ..]]
 set src  "$root/src/rtl"
-set out  "$root/build/nmp_impl"
+set out  [expr {$dtype eq "fp16" ? "$root/build/nmp_impl" : "$root/build/nmp_impl_$dtype"}]
+if { $variant ne "" } { set out "${out}_$variant" }
 file mkdir $out
 
 set sources [list \
     "$src/nmp_accelerator/nmp_address_generator.sv" \
     "$src/nmp_accelerator/nmp_lane_array.sv" \
+    "$src/nmp_accelerator/nmp_lane_array_mxint8.sv" \
+    "$src/nmp_accelerator/nmp_lane_array_mxint8_preshift.sv" \
+    "$src/nmp_accelerator/nmp_scale_buffer_mxint8.sv" \
     "$src/nmp_accelerator/nmp_token_table.sv" \
     "$src/nmp_accelerator/nmp_output_acc.sv" \
     "$src/nmp_accelerator/nmp_exp2.sv" \
@@ -116,7 +134,7 @@ read_xdc $xdc
 
 puts "\n================ synthesis, target $T ns ================"
 synth_design -top $top -part $part -mode out_of_context \
-             -include_dirs $incdirs -verilog_define NMP_NO_STATS -flatten_hierarchy none -retiming
+             -include_dirs $incdirs -verilog_define $defines -flatten_hierarchy none -retiming
 report_utilization -hierarchical -file "$out/util_synth_$T.rpt"
 set wns_synth [diagnostics synth $T $out]
 
