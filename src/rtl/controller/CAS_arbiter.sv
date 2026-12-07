@@ -40,17 +40,11 @@ logic change_round;
 always_latch begin
     if ( ready_to_cmd_cas &&  cmd_inter_selected == actual_cmd_serving_type) begin
         if (actual_cmd_serving_type == P_COL_WRT) begin
-            wr_ram_cas_req_id <= {req_id_selected_by_bg, actual_bank_serving[actual_bank_serving_index]};
-            rd_ram_cas_req_id <= rd_ram_cas_req_id;
+            wr_ram_cas_req_id = {req_id_selected_by_bg, actual_bank_serving[actual_bank_serving_index]};
         end
         else begin
-            rd_ram_cas_req_id <= {req_id_selected_by_bg, actual_bank_serving[actual_bank_serving_index]};
-            wr_ram_cas_req_id <= wr_ram_cas_req_id;
+            rd_ram_cas_req_id = {req_id_selected_by_bg, actual_bank_serving[actual_bank_serving_index]};
         end
-    end
-    else begin
-        wr_ram_cas_req_id <= wr_ram_cas_req_id;
-        rd_ram_cas_req_id <= rd_ram_cas_req_id;
     end
 end
 
