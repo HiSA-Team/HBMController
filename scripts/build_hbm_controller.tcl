@@ -24,6 +24,7 @@ add_files -norecurse -fileset sources_1 -copy_to $project_dir/$project.srcs/sour
     $src_dir/rtl/controller/llcf_cas_cmd_driver.sv \
     $src_dir/rtl/controller/llcf_ras_cmd_driver.sv \
     $src_dir/rtl/controller/llcf_read_data_driver.sv \
+    $src_dir/rtl/controller/hbm_write_buffer.sv \
     $src_dir/rtl/controller/llcf_write_data_driver.sv \
 
     $src_dir/rtl/controller/bs_cmd_internal.sv \
