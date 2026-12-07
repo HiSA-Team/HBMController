@@ -30,21 +30,25 @@ localparam INDEX_QUEUE_WIDTH = $clog2(P_WRT_DATA_BUFFER_LEN);
 logic [P_DATA_WIDTH - 1    : 0 ]   wrt_data_buffer_ps0         [ 0 : P_WRT_DATA_BUFFER_LEN-1 ];                               
 logic [INDEX_QUEUE_WIDTH-1 : 0 ]   wrt_data_buffer_head_ps0;
 logic [INDEX_QUEUE_WIDTH-1 : 0 ]   wrt_data_buffer_tail_ps0; 
-logic [INDEX_QUEUE_WIDTH-1 : 0 ]   wrt_data_buffer_tail_for_reset_ps0;
-logic [INDEX_QUEUE_WIDTH-1 : 0 ]   wrt_data_buffer_tail_for_reset_ps1; 
 logic [INDEX_QUEUE_WIDTH   : 0 ]   wrt_data_buffer_cnt_ps0; 
 
-logic [2:0] wrt_to_data_cnt_ps0 [ 0 : P_WRT_DATA_BUFFER_LEN-1 ];
+logic                              wrt_due_ps0;
 
+hbm_write_due #(
+    .DELAY ( tWL - 2 )
+) wrt_due_timer_ps0 (
+    .clock_i  ( clock_i              ),
+    .reset_ni ( reset_ni             ),
+    .launch_i ( wrt_data_ps0_valid_i ),
+    .due_o    ( wrt_due_ps0          )
+);
 
 logic                              incr_wrt_data_buffer_cnt_ps0;
 logic                              deincr_wrt_data_buffer_cnt_ps0;
 
-logic                              rst_wrt_to_data_cnt_ps0;
-
 
 assign     incr_wrt_data_buffer_cnt_ps0 = wrt_data_ps0_valid_i;
-assign     deincr_wrt_data_buffer_cnt_ps0 = (wrt_data_buffer_cnt_ps0 > 0) && (wrt_to_data_cnt_ps0[wrt_data_buffer_tail_ps0] == tWL-2'h2);
+assign     deincr_wrt_data_buffer_cnt_ps0 = (wrt_data_buffer_cnt_ps0 > 0) && wrt_due_ps0;
 
 
 /****************************************/
@@ -66,44 +70,6 @@ always @ ( posedge clock_i or negedge reset_ni ) begin
             wrt_data_buffer_cnt_ps0 <= wrt_data_buffer_cnt_ps0;
         end
     end 
-end
-
-assign rst_wrt_to_data_cnt_ps0 = wrt_data_ps0_valid_i /*&& wrt_data_buffer_cnt_ps0 < P_WRT_DATA_BUFFER_LEN*/;
-
-genvar i;
-generate
-    for ( i=0; i<P_WRT_DATA_BUFFER_LEN; i=i+1 ) begin
-        always @ ( posedge clock_i or negedge reset_ni ) begin
-            if( reset_ni == 1'b0 ) begin
-                wrt_to_data_cnt_ps0[i] <= {8{1'b0}};
-            end
-            else begin
-                if (rst_wrt_to_data_cnt_ps0)  begin
-                    if ( i == wrt_data_buffer_tail_for_reset_ps0 ) begin
-                        wrt_to_data_cnt_ps0[i] <= {8{1'b0}};
-                    end
-                    else begin
-                        wrt_to_data_cnt_ps0[i]  <= wrt_to_data_cnt_ps0[i] + 1'b1;
-                    end
-                end
-                else begin
-                    wrt_to_data_cnt_ps0[i]  <= wrt_to_data_cnt_ps0[i]  + 1'b1;
-                end
-            end
-        end
-    end
-endgenerate
-
-
-always @ ( posedge clock_i or negedge reset_ni ) begin
-    if( reset_ni == 1'b0 ) begin
-        wrt_data_buffer_tail_for_reset_ps0 <= { INDEX_QUEUE_WIDTH { 1'b0 } }; 
-    end
-    else begin
-        if (rst_wrt_to_data_cnt_ps0)  begin
-            wrt_data_buffer_tail_for_reset_ps0 <= wrt_data_buffer_tail_for_reset_ps0 + 1'b1;
-        end
-    end
 end
 
 /**************************/
@@ -133,17 +99,23 @@ logic [INDEX_QUEUE_WIDTH-1 : 0 ]   wrt_data_buffer_head_ps1;
 logic [INDEX_QUEUE_WIDTH-1 : 0 ]   wrt_data_buffer_tail_ps1; 
 logic [INDEX_QUEUE_WIDTH   : 0 ]   wrt_data_buffer_cnt_ps1; 
 
-logic [2:0] wrt_to_data_cnt_ps1 [ 0 : P_WRT_DATA_BUFFER_LEN-1 ];
+logic                              wrt_due_ps1;
 
+hbm_write_due #(
+    .DELAY ( tWL - 1 )
+) wrt_due_timer_ps1 (
+    .clock_i  ( clock_i              ),
+    .reset_ni ( reset_ni             ),
+    .launch_i ( wrt_data_ps1_valid_i ),
+    .due_o    ( wrt_due_ps1          )
+);
 
 logic                              incr_wrt_data_buffer_cnt_ps1;
 logic                              deincr_wrt_data_buffer_cnt_ps1;
 
-logic                              rst_wrt_to_data_cnt_ps1;
-
 
 assign     incr_wrt_data_buffer_cnt_ps1 = wrt_data_ps1_valid_i;
-assign     deincr_wrt_data_buffer_cnt_ps1 = (wrt_data_buffer_cnt_ps1 > 0) && (wrt_to_data_cnt_ps1[wrt_data_buffer_tail_ps1] == tWL-2'h1);
+assign     deincr_wrt_data_buffer_cnt_ps1 = (wrt_data_buffer_cnt_ps1 > 0) && wrt_due_ps1;
 
 
 /****************************************/
@@ -166,44 +138,6 @@ always @ ( posedge clock_i or negedge reset_ni ) begin
         end
     end 
 end
-
-assign rst_wrt_to_data_cnt_ps1 = wrt_data_ps1_valid_i /*&&  (wrt_data_buffer_cnt_ps1 < P_WRT_DATA_BUFFER_LEN)*/;
-
-generate
-    for ( i=0; i<P_WRT_DATA_BUFFER_LEN; i=i+1 ) begin
-        always @ ( posedge clock_i or negedge reset_ni ) begin
-            if( reset_ni == 1'b0 ) begin
-                wrt_to_data_cnt_ps1[i] <= {8{1'b0}};
-            end
-            else begin
-                if (rst_wrt_to_data_cnt_ps1)  begin
-                    if ( i == wrt_data_buffer_tail_for_reset_ps1 ) begin
-                        wrt_to_data_cnt_ps1[i] <= {8{1'b0}};
-                    end
-                    else begin
-                        wrt_to_data_cnt_ps1[i]  <= wrt_to_data_cnt_ps1[i] + 1'b1;
-                    end
-                end
-                else begin
-                    wrt_to_data_cnt_ps1[i]  <= wrt_to_data_cnt_ps1[i]  + 1'b1;
-                end
-            end
-        end
-    end
-endgenerate
-
-
-always @ ( posedge clock_i or negedge reset_ni ) begin
-    if( reset_ni == 1'b0 ) begin
-        wrt_data_buffer_tail_for_reset_ps1 <= { INDEX_QUEUE_WIDTH { 1'b0 } }; 
-    end
-    else begin
-        if (rst_wrt_to_data_cnt_ps1)  begin
-            wrt_data_buffer_tail_for_reset_ps1 <= wrt_data_buffer_tail_for_reset_ps1 + 1'b1;
-        end
-    end
-end
-
 
 /**************************/
 /* FILL WRITE DATA BUFFER */
