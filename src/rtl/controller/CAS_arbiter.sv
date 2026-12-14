@@ -37,20 +37,21 @@ logic [P_CMD_ID_WIDTH-1:0]                      cmd_id_selected_by_bg;
 
 logic change_round;
 
-always_latch begin
-    if ( ready_to_cmd_cas &&  cmd_inter_selected == actual_cmd_serving_type) begin
-        if (actual_cmd_serving_type == P_COL_WRT) begin
-            wr_ram_cas_req_id <= { req_id_selected_by_bg[P_REQ_ID_CAS_RAM_WIDTH-1:0], actual_bank_serving[actual_bank_serving_index] };
-            rd_ram_cas_req_id <= rd_ram_cas_req_id;
-        end
-        else begin
-            rd_ram_cas_req_id <= { req_id_selected_by_bg[P_REQ_ID_CAS_RAM_WIDTH-1:0], actual_bank_serving[actual_bank_serving_index] };
-            wr_ram_cas_req_id <= wr_ram_cas_req_id;
-        end
+/* Address of the CAS RAMs: follows the selected command and is held while the
+   LLCF stalls. A register and not a latch, so that static timing covers it.  */
+logic [P_REQ_ID_CAS_RAM_WIDTH+P_BA_ADDR_WIDTH-2:0]  ram_cas_req_id;
+logic [P_REQ_ID_CAS_RAM_WIDTH+P_BA_ADDR_WIDTH-2:0]  r_ram_cas_req_id;
+
+assign ram_cas_req_id    = ready_to_cmd_cas ? { req_id_selected_by_bg[P_REQ_ID_CAS_RAM_WIDTH-1:0], actual_bank_serving[actual_bank_serving_index] } : r_ram_cas_req_id;
+assign wr_ram_cas_req_id = ram_cas_req_id;
+assign rd_ram_cas_req_id = ram_cas_req_id;
+
+always @ ( posedge clock_i or negedge reset_ni ) begin : ram_cas_req_id_driver
+    if ( reset_ni == 1'b0 ) begin
+        r_ram_cas_req_id <= { (P_REQ_ID_CAS_RAM_WIDTH+P_BA_ADDR_WIDTH-1) { 1'b0 } };
     end
     else begin
-        wr_ram_cas_req_id <= wr_ram_cas_req_id;
-        rd_ram_cas_req_id <= rd_ram_cas_req_id;
+        r_ram_cas_req_id <= ram_cas_req_id;
     end
 end
 

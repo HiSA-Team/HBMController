@@ -39,6 +39,7 @@
 - [ ] Simulate the real controller with one channel against a simple model of `hbm_0` (init handshake, read data)
 - [x] Host script: load the request BRAM, read the result BRAM, compare (`scripts/bringup_traffic.py`)
 - [ ] First bitstream: check init, read latency on the ILA, HBM temperature
+- [ ] Board: 2048 writes per lane stall the controller (72 and 66 accepted). Suspect: the latch on the CAS RAM address in `CAS_arbiter.sv`, now a register. Close timing on it at 450 MHz and repeat the test
 - [ ] Measure throughput and latency on the board and compare with simulation
 - [ ] 16 channels (`VERSIONS.md`, v2)
 - [ ] Accelerator on its own clock, with Xilinx FIFOs in the front end
