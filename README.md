@@ -163,6 +163,8 @@ make bringup_au280_compile
 
 The bitstream and the debug probes are copied to `build/bitstreams/`.
 
+[`scripts/bringup_traffic.py`](scripts/bringup_traffic.py) is the host side: `write`, `read` and `check`, with a start from the VIO (`vio_run_0`) after each of the first two.
+
 ---
 
 ## Simulation flow

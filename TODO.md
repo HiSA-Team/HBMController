@@ -37,7 +37,7 @@
 - [x] Simulate the traffic generator against the behavioural channel model (`src/sim/verilator/run_traffic_generator.sh`)
 - [x] Simulate the memories with the testbench as host (`src/sim/verilator/run_traffic_memory.sh`)
 - [ ] Simulate the real controller with one channel against a simple model of `hbm_0` (init handshake, read data)
-- [ ] Host scripts: load the request BRAM, dump the result BRAM, compare
+- [x] Host script: load the request BRAM, read the result BRAM, compare (`scripts/bringup_traffic.py`)
 - [ ] First bitstream: check init, read latency on the ILA, HBM temperature
 - [ ] Measure throughput and latency on the board and compare with simulation
 - [ ] 16 channels (`VERSIONS.md`, v2)
