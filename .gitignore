@@ -18,6 +18,8 @@ build
 build*
 build/*
 build*/*
+# IP scripts are sources, not build output
+!ips/build_*.tcl
 
 vivado.*
 .Xil

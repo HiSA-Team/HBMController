@@ -42,7 +42,9 @@ module HBM_controller_top#
     parameter P_MAPPING_POLICY        = 1,
     /* 0: APB_PCLK_0 is a package pin (IBUF+BUFG inside this module).
        1: APB_PCLK_0 is already a BUFG output from a parent (e.g. HBM_controller_fpga_top); tie through to APB_PCLK_BUF_0. */
-    parameter integer P_APB_PCLK0_BUFFERED = 0
+    parameter integer P_APB_PCLK0_BUFFERED = 0,
+    /* Same for APB_PCLK_1 */
+    parameter integer P_APB_PCLK1_BUFFERED = 0
 
     /* P_REQ_ID_WIDTH and P_CMD_ID_WIDTH are NOT parameters: they are localparams
        in hbm_controller.svh, because every module in the channel has to agree on
@@ -63,7 +65,8 @@ module HBM_controller_top#
     // input [31:0]address,
     // input [256-1:0]write_data,
     // input [1:0]request,
-    output dfi_clk_buf [0:N_CHANNELS-1],
+    /* Always 16: the HBM IP needs every DFI clock, whatever N_CHANNELS is */
+    output dfi_clk_buf [0:15],
     output hbm_cattrip_output,
 
     /* Request port, one per channel, two lanes per channel (one per
@@ -111,7 +114,6 @@ localparam MMCM_CLKIN1_PERIOD    = 10.000;
 
 /*(* keep = "TRUE" *)*/ wire      APB_PCLK_BUF_0;
 /*(* keep = "TRUE" *)*/ wire      APB_PRESET_N_sync_0;
-/*(* keep = "TRUE" *)*/ wire      APB_PCLK_IBUF_1;
 /*(* keep = "TRUE" *)*/ wire      APB_PCLK_BUF_1;
 /*(* keep = "TRUE" *)*/ wire      APB_PRESET_N_sync_1;
 
@@ -184,6 +186,7 @@ wire   [7:0]   dfi_dw_wrdata_dqs_p0[0:16-1];
 wire   [7:0]   dfi_dw_wrdata_dqs_p1[0:16-1];
 
 wire          DRAM_STAT_CATTRIP;
+wire          DRAM_STAT_CATTRIP_1;
 wire   [6:0]  DRAM_STAT_TEMP;
 
 wire      [31:0]  APB_PRDATA;
@@ -451,15 +454,21 @@ reg  [3:0]    cnt_rst_1;
     .O (HBM_REF_CLK_buf_0)
     );
 
-    IBUF u_APB_PCLK_IBUF_1  (
-    .I (APB_PCLK_1),
-    .O (APB_PCLK_IBUF_1)
-    );
-
-    BUFG u_APB_PCLK_BUFG_1  (
-    .I (APB_PCLK_IBUF_1),
-    .O (APB_PCLK_BUF_1)
-    );
+    generate
+        if (P_APB_PCLK1_BUFFERED == 0) begin : g_apb1_ibuf_bufg
+            wire apb_pclk_ibuf_1;
+            IBUF u_APB_PCLK_IBUF_1 (
+                .I (APB_PCLK_1),
+                .O (apb_pclk_ibuf_1)
+            );
+            BUFG u_APB_PCLK_BUFG_1 (
+                .I (apb_pclk_ibuf_1),
+                .O (APB_PCLK_BUF_1)
+            );
+        end else begin : g_apb1_from_parent_bufg
+            assign APB_PCLK_BUF_1 = APB_PCLK_1;
+        end
+    endgenerate
 
     BUFG u_HBM_REF_CLK_1  (
     .I (HBM_REF_CLK_0),
@@ -744,6 +753,8 @@ reg  [3:0]    cnt_rst_1;
         end
     end
 
+/* Channels without a controller stay in reset. 7 and 15 share clock and reset
+   with 6 and 14. */
 genvar i;
 generate
 for( i = 0; i < 16; i = i+1 ) begin : g_dfi_rst
@@ -753,7 +764,7 @@ for( i = 0; i < 16; i = i+1 ) begin : g_dfi_rst
             if (~ARESET_N_0) begin
                 dfi_rst_n[6] <= 1'b0;
             end else begin
-                dfi_rst_n[6] <= rst0_st0_r2_n[6];
+                dfi_rst_n[6] <= rst0_st0_r2_n[6] & (6 < N_CHANNELS);
             end
         end
 
@@ -766,7 +777,7 @@ for( i = 0; i < 16; i = i+1 ) begin : g_dfi_rst
             if (~ARESET_N_1) begin
                 dfi_rst_n[14] <= 1'b0;
             end else begin
-                dfi_rst_n[14] <= rst0_st0_r2_n[14];
+                dfi_rst_n[14] <= rst0_st0_r2_n[14] & (14 < N_CHANNELS);
             end
         end
 
@@ -780,7 +791,7 @@ for( i = 0; i < 16; i = i+1 ) begin : g_dfi_rst
                 if (~ARESET_N_1) begin
                     dfi_rst_n[i] <= 1'b0;
                 end else begin
-                    dfi_rst_n[i] <= rst0_st0_r2_n[i];
+                    dfi_rst_n[i] <= rst0_st0_r2_n[i] & (i < N_CHANNELS);
                 end
             end
         end
@@ -789,7 +800,7 @@ for( i = 0; i < 16; i = i+1 ) begin : g_dfi_rst
                 if (~ARESET_N_0) begin
                     dfi_rst_n[i] <= 1'b0;
                 end else begin
-                    dfi_rst_n[i] <= rst0_st0_r2_n[i];
+                    dfi_rst_n[i] <= rst0_st0_r2_n[i] & (i < N_CHANNELS);
                 end
             end
         end
@@ -1039,6 +1050,44 @@ for (i=0; i < N_CHANNELS; i = i+1)  begin : g_channel
 end
 endgenerate
 
+/* Channels without a controller: same DFI values a controller drives in reset,
+   so their DRAM is never initialized. Empty with N_CHANNELS = 16. */
+generate
+for (i = N_CHANNELS; i < 16; i = i+1) begin : g_channel_off
+    assign dfi_init_start[i]          = '0;
+    assign dfi_aw_ck_p0[i]            = '0;
+    assign dfi_aw_cke_p0[i]           = '0;
+    assign dfi_aw_row_p0[i]           = 12'hfff;   /* NOP */
+    assign dfi_aw_col_p0[i]           = 16'hffff;  /* NOP */
+    assign dfi_dw_wrdata_p0[i]        = '0;
+    assign dfi_dw_wrdata_mask_p0[i]   = '0;
+    assign dfi_dw_wrdata_dbi_p0[i]    = '0;
+    assign dfi_dw_wrdata_par_p0[i]    = '0;
+    assign dfi_dw_wrdata_dq_en_p0[i]  = '0;
+    assign dfi_dw_wrdata_par_en_p0[i] = '0;
+    assign dfi_aw_ck_p1[i]            = '0;
+    assign dfi_aw_cke_p1[i]           = '0;
+    assign dfi_aw_row_p1[i]           = 12'hfff;   /* NOP */
+    assign dfi_aw_col_p1[i]           = 16'hffff;  /* NOP */
+    assign dfi_dw_wrdata_p1[i]        = '0;
+    assign dfi_dw_wrdata_mask_p1[i]   = '0;
+    assign dfi_dw_wrdata_dbi_p1[i]    = '0;
+    assign dfi_dw_wrdata_par_p1[i]    = '0;
+    assign dfi_dw_wrdata_dq_en_p1[i]  = '0;
+    assign dfi_dw_wrdata_par_en_p1[i] = '0;
+    assign dfi_aw_ck_dis[i]           = '0;
+    assign dfi_lp_pwr_e_req[i]        = '0;
+    assign dfi_lp_sr_e_req[i]         = '0;
+    assign dfi_lp_pwr_x_req[i]        = '0;
+    assign dfi_lp_pwr_x_e_req[i]      = '0;
+    assign dfi_aw_tx_indx_ld[i]       = '0;
+    assign dfi_dw_tx_indx_ld[i]       = '0;
+    assign dfi_dw_rx_indx_ld[i]       = '0;
+    assign dfi_ctrlupd_ack[i]         = '0;
+    assign dfi_phyupd_req[i]          = '0;
+end
+endgenerate
+
 
 hbm_0 hbm_0_i
 (
@@ -1102,6 +1151,7 @@ hbm_0 hbm_0_i
     ,.dfi_0_out_rst_n                 (dfi_out_rst_n[0]    )
     ,.apb_complete_0                  (apb_seq_complete_s)
     ,.DRAM_0_STAT_CATTRIP             (DRAM_STAT_CATTRIP)
+    ,.DRAM_1_STAT_CATTRIP             (DRAM_STAT_CATTRIP_1)
     ,.DRAM_0_STAT_TEMP                (DRAM_STAT_TEMP)
 
    ,.dfi_1_clk                       (dfi_clk_buf[1]            )
@@ -1899,8 +1949,9 @@ hbm_0 hbm_0_i
 );
 
 
+  /* Stack 1 may be kept in reset: its CATTRIP is not meaningful then */
   OBUF HBM_CATRIP_INST (
-    .I (1'b0),
+    .I (DRAM_STAT_CATTRIP | (DRAM_STAT_CATTRIP_1 & ARESET_N_1)),
     .O (hbm_cattrip_output)
     );
 

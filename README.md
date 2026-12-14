@@ -74,7 +74,7 @@ Expands to the DFI master port list through the Verilog `` `DEFINE_DFI_MASTER_PO
 
 ### Top-level module parameters (outside the SVH bundle)
 
-[`HBM_controller_top.sv`](src/rtl/controller/HBM_controller_top.sv) repeats/overrides a subset of the above as `parameter`s (e.g. `N_CHANNELS`, `P_QUEUE_LEN`, `P_MAPPING_POLICY`). CMake drives `N_CHANNELS` into Vivado generics via `build_project.tcl`. [`HBM_AXI_Wrapper.v`](src/rtl/controller/HBM_AXI_Wrapper.v) exposes `MAPPING_POLICY`; keep it aligned with `P_MAPPING_POLICY` in `hbm_controller.svh` when using the AXI path.
+[`HBM_controller_top.sv`](src/rtl/controller/HBM_controller_top.sv) repeats/overrides a subset of the above as `parameter`s (e.g. `N_CHANNELS`, `P_QUEUE_LEN`, `P_MAPPING_POLICY`). CMake drives `N_CHANNELS` into Vivado generics via `build_project.tcl`.
 
 ---
 
@@ -87,7 +87,6 @@ Expands to the DFI master port list through the Verilog `` `DEFINE_DFI_MASTER_PO
 | Request → row command queueing | `REQ_to_CMD_translator.sv` | `hbm_controller.svh` (`P_QUEUE_LEN`) |
 | Per-bank timing FSM | `bank_scheduler.sv` | `hbm_timing_constraints.svh` (bank group) |
 | Bank merge, CAS datapath, read returns | `channel_scheduler.sv`, `llcf_*.sv`, arbiters | `hbm_timing_constraints.svh` (channel/LLCF) |
-| AXI front-end | `HBM_AXI_Wrapper.v`, `HBM_AXI_Wrapper_top.v` | Wrapper `MAPPING_POLICY` + `hbm_controller.svh` |
 
 Simulation widens `P_REQ_ID_WIDTH` when `DEBUG` is set on the `sim_1` fileset (`cmake .. -DDEBUG=1`); synthesis omits `DEBUG` on `sources_1` so port widths follow the non-`DEBUG` branch of `hbm_controller.svh`.
 
@@ -152,6 +151,17 @@ QuestaSim is needed.
 ```
 make compile
 ```
+
+#### Bring-up top for the Alveo U280
+
+[`HBM_controller_au280_top.sv`](src/rtl/boards/au280/HBM_controller_au280_top.sv) puts one channel on the board, with a traffic generator loaded by the host over PCIe. It is built in a project of its own, `build/HBMBringupAU280`:
+
+```
+make bringup_au280
+make bringup_au280_compile
+```
+
+The bitstream and the debug probes are copied to `build/bitstreams/`.
 
 ---
 

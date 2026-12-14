@@ -1,0 +1,44 @@
+# TODO
+
+- [x] Remove the AXI wrappers from `src/rtl/controller/`
+- [x] Move `HBM_controller_fpga_top.sv` out of `src/rtl/controller/`
+- [x] Create `ips/` and move the HBM IP script there
+- [x] `HBM_controller_top.sv`: real CATTRIP, `APB_PCLK_1` from an internal clock, `dfi_clk_buf` always 16 wide
+- [ ] Synthesize the modified `HBM_controller_top.sv` in Vivado
+- [ ] Rerun the 16-channel testbench in Questa (no license until the end of January 2027)
+- [x] `HBM_controller_top.sv`: channels without a controller held in reset with idle DFI inputs
+- [x] Board top: power-on reset counter at 100 MHz releases stack 0 by itself; the VIO can repeat the reset
+- [x] Board top: `ARESET_N_1` and `APB_PRESET_N_1` low by default, so stack 1 stays off; the VIO can release them
+- [ ] Questa, one channel: `dfi_out_rst_n[0]` and `dfi_init_complete[0]` rise with the other channels in reset, and the stack 1 CATTRIP stays at 0
+- [ ] After the first bring-up: disable the unused PHYs in the HBM IP (`USER_PHY_ENABLE_xx`)
+- [ ] Request ids: the controller addresses its CAS RAMs with the low 7 bits of the id only. Check that two requests to the same bank, 128 ids apart, can never be pending together (the accelerator seems to take this into account)
+- [ ] Decide what to do with `async_dual_port_fifo.sv` (no users left) and `dual_port_ram.sv` (used only by the accelerator)
+- [ ] Write down how the initialization works today (clocks, resets, APB, DFI init) and which signal says it is done
+- [x] Draw the block diagram of the bring-up top (blocks, clocks, resets, clock crossings) and agree on it before writing RTL
+- [x] Constraints of the bring-up top: `HBM_controller_au280_top.xdc`, plus `HBM_controller_au280_top_debug.xdc` for the debug hub
+- [ ] `src/rtl/boards/au280/au280.xdc` is not used by the build: keep it as the pin reference or remove it
+- [x] HBM reference clock: SYSCLK0 is an LVDS pair on BJ43/BJ44, the existing XDC declares it single-ended LVCMOS18
+- [x] HBM_CATTRIP on pin D32
+- [x] `ips/`: scripts for the XDMA and the AXI BRAM controller
+- [ ] First Vivado run of the bring-up project: property names in the `ips/` scripts, port lists of the IPs against the board top (XDMA above all, AXI id width 4 assumed), `dual_clock_ram.sv` mapped to block RAM, debug hub on the 100 MHz clock
+- [x] `ips/`: scripts for the VIOs and the ILA
+- [x] Format of one entry of the request BRAM: `{ read, address[31:0], write_data[255:0] }`, the id is the index of the entry
+- [x] Map the 289-bit request entry onto the data width of the XDMA side: 64-byte records, see the address map in `traffic_memory.sv`
+- [x] Request BRAM: written by the host through XDMA, read by the traffic generator (`src/rtl/boards/au280/traffic_memory.sv`)
+- [x] Traffic generator, one per lane (`src/rtl/boards/au280/traffic_generator.sv`)
+- [x] Result BRAM: written by the traffic generator with the read returns, read by the host through XDMA (`traffic_memory.sv`)
+- [x] False paths: none needed between the two sides of the BRAMs; the resets and the status bits that cross are in the XDC
+- [ ] After the first implementation: `report_cdc` and `report_clock_interaction`, to see that nothing else crosses
+- [x] VIO: start, reset, number of requests; status: init done, test done, counters
+- [x] ILA on the request and read-return ports of channel 0
+- [ ] Debug of the init signals inside the controller (MMCM lock, APB done, `dfi_init_complete`, DFI commands): they are not ports of `HBM_controller_top`
+- [x] Board top for the U280, one channel (`VERSIONS.md`, v1): `src/rtl/boards/au280/HBM_controller_au280_top.sv`
+- [x] Build flow for the board top up to the bitstream: `make bringup_au280`, `make bringup_au280_compile`
+- [x] Simulate the traffic generator against the behavioural channel model (`src/sim/verilator/run_traffic_generator.sh`)
+- [x] Simulate the memories with the testbench as host (`src/sim/verilator/run_traffic_memory.sh`)
+- [ ] Simulate the real controller with one channel against a simple model of `hbm_0` (init handshake, read data)
+- [ ] Host scripts: load the request BRAM, dump the result BRAM, compare
+- [ ] First bitstream: check init, read latency on the ILA, HBM temperature
+- [ ] Measure throughput and latency on the board and compare with simulation
+- [ ] 16 channels (`VERSIONS.md`, v2)
+- [ ] Accelerator on its own clock, with Xilinx FIFOs in the front end
